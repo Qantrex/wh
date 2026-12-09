@@ -66,7 +66,15 @@ Harder haggling costs deals. Over the backtest's 99k private ads (each estimated
 
 ## Install
 
-Needs Python 3.11+ (standard library only) and, for the AI commands, Claude Code. Both links point into the clone, so a `git pull` updates the tool and the skill at once.
+One command on macOS or Linux; run it again to update:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Qantrex/wh/main/install.sh | bash
+```
+
+It clones the repo to `~/Projects/wh` (`WH_DIR` changes that), links `wh` into `~/.local/bin` and the skill into `~/.claude/skills/willhaben`, puts `~/.local/bin` on your PATH, gets Python 3.11+ through Homebrew if needed, and asks for your name, place and notes folder once (`~/.config/wh/config.toml`).
+
+By hand: needs Python 3.11+ (standard library only) and, for the AI commands, Claude Code. Both links point into the clone, so a `git pull` updates the tool and the skill at once.
 
 ```bash
 git clone https://github.com/Qantrex/wh ~/Projects/wh && cd ~/Projects/wh
