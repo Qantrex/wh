@@ -349,6 +349,25 @@ class WhTests(TmpDbCase):
             wh.cmd_photos(ns)
         self.assertTrue(os.path.exists(os.path.join(photo_dir, "9999991-01.webp")))
 
+        # without ImageMagick, macOS's sips converts it
+        tried = []
+
+        def only_sips(cmd, **kw):
+            tried.append(cmd[0])
+            if cmd[0] != "sips":
+                raise FileNotFoundError(cmd[0])
+            with open(cmd[-1], "wb") as f:
+                f.write(b"\xff\xd8jpeg")
+            return subprocess.CompletedProcess(cmd, 0)
+        out = io.StringIO()
+        with mock.patch.object(wh, "fetch", side_effect=fake_fetch), \
+             mock.patch.object(wh, "db", return_value=c), \
+             mock.patch("subprocess.run", side_effect=only_sips), mock.patch("sys.stdout", out):
+            wh.cmd_photos(ns)
+        self.assertEqual(tried, ["magick", "convert", "sips"])
+        self.assertEqual(out.getvalue().strip(), os.path.join(photo_dir, "9999991-01.jpg"))
+        self.assertFalse(os.path.exists(os.path.join(photo_dir, "9999991-01.webp")))
+
     def test_a_page_without_ad_data_is_an_error_not_an_offline_ad(self):
         c = wh.db()
         self.addCleanup(c.close)
@@ -1313,6 +1332,36 @@ PRICING-RULE
 
 - QUIRK-RULE
 """
+
+
+class OldPythonTest(unittest.TestCase):
+    """macOS's python3 is 3.9: wh hands over to a newer Python it can find, or says what to install."""
+
+    def run_as_old(self, path, tried=False):
+        wh_file = os.path.join(HERE, "wh")
+        code = ("import sys; sys.version_info = (3, 9, 6); sys.argv = ['wh', 'doctor']; __file__ = %r; "
+                "exec(compile(open(__file__).read(), __file__, 'exec'))" % wh_file)
+        env = dict(os.environ, PATH=path)
+        env.pop("WH_PYTHON_TRIED", None)
+        if tried:
+            env["WH_PYTHON_TRIED"] = "1"
+        return subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=30)
+
+    def test_hands_over_to_a_newer_python(self):
+        with tempfile.TemporaryDirectory() as d:
+            fake = os.path.join(d, "python3.13")
+            with open(fake, "w") as f:
+                f.write('#!/bin/sh\necho "$WH_PYTHON_TRIED $*"\n')
+            os.chmod(fake, 0o755)
+            r = self.run_as_old(d)
+        self.assertEqual(r.stdout.strip(), "1 %s doctor" % os.path.realpath(os.path.join(HERE, "wh")))
+
+    def test_says_what_to_install_when_there_is_none(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = self.run_as_old(d, tried=True)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("wh needs Python 3.11 or newer", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
 
 
 class SkillRulesTest(unittest.TestCase):

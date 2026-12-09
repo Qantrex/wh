@@ -20,15 +20,34 @@ if ! git --version >/dev/null 2>&1; then
   die "git is missing. Install it, then run this command again."
 fi
 
-# Python 3.11+ (macOS ships 3.9, which is too old)
-py_ok() { command -v "$1" >/dev/null 2>&1 && "$1" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; }
-if ! py_ok python3; then
-  if command -v brew >/dev/null 2>&1; then
-    say "Installing a current Python with Homebrew (your python3 is older than 3.11) ..."
-    brew install python
+# Python 3.11+ (macOS ships 3.9, which is too old). wh finds a newer one by itself even when python3 is the old one.
+PY_PKG="https://www.python.org/ftp/python/3.13.9/python-3.13.9-macos11.pkg"
+new_python() {
+  for p in python3 python3.15 python3.14 python3.13 python3.12 python3.11 /opt/homebrew/bin/python3 \
+           /usr/local/bin/python3 /Library/Frameworks/Python.framework/Versions/Current/bin/python3; do
+    if command -v "$p" >/dev/null 2>&1 && "$p" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
+      return 0
+    fi
+  done
+  return 1
+}
+if ! new_python; then
+  BREW=""
+  for b in brew /opt/homebrew/bin/brew /usr/local/bin/brew; do
+    command -v "$b" >/dev/null 2>&1 && { BREW="$b"; break; }
+  done
+  if [ -n "$BREW" ]; then
+    say "Installing a current Python with Homebrew (yours is older than 3.11) ..."
+    "$BREW" install python
     hash -r
+  elif [ "$(uname)" = Darwin ]; then
+    say "Downloading the Python installer from python.org ..."
+    PKG="${TMPDIR:-/tmp}/wh-python.pkg"
+    curl -fsSL -o "$PKG" "$PY_PKG" || die "could not download $PY_PKG: install Python 3.11+ from python.org, then run this command again."
+    open "$PKG"
+    die "The Python installer is open: click through it, then run this command again."
   fi
-  py_ok python3 || die "wh needs Python 3.11 or newer as python3. Install it (brew install python, or python.org), open a new terminal and run this command again."
+  new_python || die "wh needs Python 3.11 or newer. Install it (brew install python, or python.org), open a new terminal and run this command again."
 fi
 
 # the code and the skill
@@ -74,14 +93,18 @@ if [ ! -f "$CONF" ]; then
     printf 'Your first name, for message drafts (Enter to skip): '; read -r name < /dev/tty || true
     printf 'Your town or postcode, for pickups (Enter to skip): '; read -r place < /dev/tty || true
     printf 'Folder for buy/sell notes [%s]: ' "$notes"; read -r n < /dev/tty || true
-    [ -n "${n:-}" ] && notes="${n/#\~/$HOME}"
+    if [ -n "${n:-}" ]; then notes="${n/#\~/$HOME}"; fi
   fi
-  mkdir -p "$notes"
+  if ! mkdir -p "$notes" 2>/dev/null; then
+    say "Could not create $notes (on a Mac: no access to that folder?), using ~/.local/share/wh/notes instead."
+    notes="$HOME/.local/share/wh/notes"
+    mkdir -p "$notes"
+  fi
   toml() { printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"; }
   {
     echo "notes = $(toml "$notes")"
-    [ -n "$name" ] && echo "name = $(toml "$name")"
-    [ -n "$place" ] && echo "location = $(toml "$place")"
+    if [ -n "$name" ]; then echo "name = $(toml "$name")"; fi
+    if [ -n "$place" ]; then echo "location = $(toml "$place")"; fi
   } > "$CONF"
   say "Wrote $CONF (edit it any time)."
 fi

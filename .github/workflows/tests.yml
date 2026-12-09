@@ -25,3 +25,36 @@ jobs:
           mkdir -p "$RUNNER_TEMP/notes"
           ./wh --help > /dev/null
           WH_NOTES="$RUNNER_TEMP/notes" WH_DB="$RUNNER_TEMP/wh.db" ./wh doctor
+
+  macos:
+    # What a friend's Mac does: install.sh under macOS's own bash 3.2 and BSD tools, twice (install, then update),
+    # wh on the system's old python3 handing over to a newer one, and sips converting WebP photos.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: install.sh with /bin/bash, then again as an update
+        run: |
+          git checkout -B ci
+          export HOME="$RUNNER_TEMP/home" WH_REPO="$GITHUB_WORKSPACE"
+          mkdir -p "$HOME"
+          /bin/bash --version | head -1
+          /bin/bash install.sh < /dev/null
+          /bin/bash install.sh < /dev/null
+          cat "$HOME/.config/wh/config.toml"
+          test -L "$HOME/.claude/skills/willhaben"
+      - name: wh on the system's old python3
+        run: |
+          PATH=/usr/bin:/bin /usr/bin/python3 --version
+          PATH=/usr/bin:/bin HOME="$RUNNER_TEMP/home" "$RUNNER_TEMP/home/.local/bin/wh" doctor
+      - name: sips turns WebP into JPEG
+        run: |
+          echo 'UklGRjwAAABXRUJQVlA4IDAAAADQAQCdASoCAAIAAgA0JaACdLoB+AADsAD+8MQL/yC5YXXI1/8gP+QH/ID/+PIAAAA=' | base64 -D > t.webp
+          sips -s format jpeg t.webp --out t.jpg
+          file t.jpg | grep -q JPEG
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Unit tests (offline)
+        run: python test_wh.py

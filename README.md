@@ -72,7 +72,7 @@ One command on macOS or Linux; run it again to update:
 curl -fsSL https://raw.githubusercontent.com/Qantrex/wh/main/install.sh | bash
 ```
 
-It clones the repo to `~/Projects/wh` (`WH_DIR` changes that), links `wh` into `~/.local/bin` and the skill into `~/.claude/skills/willhaben`, puts `~/.local/bin` on your PATH, gets Python 3.11+ through Homebrew if needed, and asks for your name, place and notes folder once (`~/.config/wh/config.toml`).
+It clones the repo to `~/Projects/wh` (`WH_DIR` changes that), links `wh` into `~/.local/bin` and the skill into `~/.claude/skills/willhaben`, puts `~/.local/bin` on your PATH, gets Python 3.11+ if needed (Homebrew, or on a Mac without it python.org's installer, then run it again), and asks for your name, place and notes folder once (`~/.config/wh/config.toml`).
 
 By hand: needs Python 3.11+ (standard library only) and, for the AI commands, Claude Code. Both links point into the clone, so a `git pull` updates the tool and the skill at once.
 
