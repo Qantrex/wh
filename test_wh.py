@@ -5,6 +5,7 @@ import io
 import json
 import re
 import os
+import ssl
 import subprocess
 import tempfile
 import unittest
@@ -1362,6 +1363,21 @@ class OldPythonTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("wh needs Python 3.11 or newer", r.stderr)
         self.assertNotIn("Traceback", r.stderr)
+
+
+class TlsTest(unittest.TestCase):
+    def test_no_ca_certificates_falls_back_to_the_system_bundle(self):
+        # python.org's macOS Python before "Install Certificates.command": no default cafile or capath
+        none = ssl.DefaultVerifyPaths(None, None, "", "", "", "")
+        some = ssl.DefaultVerifyPaths("/etc/ssl/certs/ca.pem", None, "", "", "", "")
+        with tempfile.NamedTemporaryFile() as ca:
+            for paths, expected in ((none, [mock.call(ca.name)]), (some, [])):
+                ctx = mock.Mock()
+                with mock.patch.object(wh.ssl, "create_default_context", return_value=ctx), \
+                     mock.patch.object(wh.ssl, "get_default_verify_paths", return_value=paths), \
+                     mock.patch.object(wh, "SYSTEM_CA", ca.name):
+                    self.assertIs(wh.https_context(), ctx)
+                self.assertEqual(ctx.load_verify_locations.call_args_list, expected)
 
 
 class SkillRulesTest(unittest.TestCase):

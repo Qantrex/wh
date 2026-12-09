@@ -47,6 +47,7 @@ jobs:
       - name: wh on the system's old python3
         run: |
           PATH=/usr/bin:/bin /usr/bin/python3 --version
+          ls -l /etc/ssl/cert.pem
           PATH=/usr/bin:/bin HOME="$RUNNER_TEMP/home" "$RUNNER_TEMP/home/.local/bin/wh" doctor
       - name: sips turns WebP into JPEG
         run: |

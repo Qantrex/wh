@@ -36,6 +36,7 @@ import math
 import re
 import shutil
 import sqlite3
+import ssl
 import statistics
 import subprocess
 import tempfile
@@ -153,7 +154,21 @@ class _SameHostsRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-urllib.request.install_opener(urllib.request.build_opener(_SameHostsRedirect))
+SYSTEM_CA = "/etc/ssl/cert.pem"                             # macOS's (and many Linuxes') CA bundle
+
+
+def https_context():
+    """The default TLS context. python.org's macOS Python has no CA certificates until its "Install Certificates"
+    step has run, so then the system's bundle is used instead of failing every request."""
+    ctx = ssl.create_default_context()
+    paths = ssl.get_default_verify_paths()
+    if not (paths.cafile or paths.capath) and os.path.isfile(SYSTEM_CA):
+        ctx.load_verify_locations(SYSTEM_CA)
+    return ctx
+
+
+urllib.request.install_opener(urllib.request.build_opener(
+    _SameHostsRedirect, urllib.request.HTTPSHandler(context=https_context())))
 
 
 def unzip(body):
