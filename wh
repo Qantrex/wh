@@ -3019,6 +3019,10 @@ def main():
     s.add_argument("--yes", action="store_true")
     s.set_defaults(fn=account.cmd_edit)
 
+    s = sub.add_parser("tui", help="your chats and own ads in a full-screen terminal view: read, reply, change a "
+                                   "price (each only after a y on a screen that shows it)")
+    s.set_defaults(fn=lambda a: __import__("tui").cmd_tui(a))
+
     a = ap.parse_args()
     if a.cmd not in ("profiles", "doctor"):
         for path in profiles.TEMPLATE_ERRORS:

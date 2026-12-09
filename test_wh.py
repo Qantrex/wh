@@ -2839,6 +2839,10 @@ class AccountChatTests(AccountCase):
         r = account.chat_row(fake_conversation())
         self.assertEqual((r["turn"], r["who"], r["ad"]), ("you", "Max [31m", "Testrad blau"))
         self.assertEqual(account.chat_row(fake_conversation(mine=True))["turn"], "them")
+        self.assertTrue(r["waiting"])
+        gone = fake_conversation()
+        gone["ad_info"]["status"] = "sold"
+        self.assertFalse(account.chat_row(gone)["waiting"])             # sold or expired: nothing to answer
 
     def test_find_conversation(self):
         convs = [fake_conversation(), fake_conversation("c0ffee11-0000", ad_id=42)]
@@ -3002,6 +3006,131 @@ class AccountAdTests(AccountCase):
         with mock.patch.object(account.urllib.request, "build_opener", return_value=opener):
             with self.assertRaises(account.AccountError):
                 account.cmd_edit(self.edit_args())
+
+
+
+class FakeApi:
+    """account's functions for the TUI, with made-up data; records what would change something."""
+    AccountError, SessionExpired = account.AccountError, account.SessionExpired
+    chat_row, check_message, saved_text = staticmethod(account.chat_row), staticmethod(account.check_message), \
+        staticmethod(account.saved_text)
+
+    def __init__(self):
+        self.sent, self.saved, self.send_result = [], [], ("sent", None)
+        self.ad = {"id": "1234567890", "title": "Testbrille", "status": "active", "price": "170", "views": 3,
+                   "watchers": 1, "end": "2027-01-04", "start": None, "kind": 67}
+
+    def conversations(self, c, limit):
+        other = fake_conversation("c0ffee11-0000", mine=True, ad_id=42)
+        other["unseen"] = 0
+        return [fake_conversation(), other]
+
+    def messages(self, c, cid, limit):
+        return {}, [{"text": "Ist es noch da?", "is_mine": False, "created_at": "2026-12-08T18:55:00Z", "type": "text"}]
+
+    def send_message(self, c, cid, msg):
+        self.sent.append((cid, msg))
+        return self.send_result
+
+    def my_ads(self, c):
+        return [dict(self.ad)]
+
+    def plan_edit(self, c, ad_id, price):
+        full = fake_edit_ad(170)
+        new = account.edit_body(full, price)
+        return full, new, [] if new["price"] == "170" else ["price: 170 € -> %s €" % new["price"]]
+
+    def save_and_check(self, c, ad_id, full, new):
+        self.saved.append((ad_id, new["price"]))
+        return "passive"
+
+
+class TuiTests(unittest.TestCase):
+    def setUp(self):
+        import tui
+        self.tui = tui
+        self.api = FakeApi()
+        self.app = tui.App(None, self.api)
+        self.app.load_chats()
+
+    def keys(self, *ks):
+        for k in ks:
+            for ch in (k if isinstance(k, str) and len(k) > 1 else [k]):
+                self.app.key(ch)
+
+    def test_reply_needs_an_explicit_y(self):
+        self.keys("\n", "r", "Ja, noch da.", "\n", "LG", "\x04")        # open, reply, two lines, Ctrl+D
+        title, lines, _ = self.app.pending
+        self.assertIn("Send this message to", title)
+        self.assertIn("Ja, noch da.", lines)
+        self.assertEqual(self.api.sent, [])
+        self.keys("\r")                                                  # Enter does not confirm
+        self.keys("x")
+        self.assertEqual(self.api.sent, [])
+        self.keys("n")
+        self.assertIsNone(self.app.pending)
+        self.assertEqual(self.api.sent, [])
+        self.assertEqual(self.app.status, "Not sent.")
+        self.keys("r", "Hallo", "\x04", "y")
+        self.assertEqual(self.api.sent, [("c0ffee00-1111-2222-3333-444455556666", "Hallo")])
+        self.assertIn("Sent", self.app.status)
+
+    def test_escape_cancels_a_reply_and_empty_is_refused(self):
+        self.keys("\n", "r", "abc", "\x1b")
+        self.assertIsNone(self.app.editor)
+        self.keys("r", "  ", "\x04")
+        self.assertIsNone(self.app.pending)
+        self.assertIn("nothing to send", self.app.status)
+        self.assertEqual(self.api.sent, [])
+
+    def test_unsure_send_says_check_before_resending(self):
+        self.api.send_result = ("unknown", "no answer from the chat server")
+        self.keys("\n", "r", "Hallo", "\x04", "y")
+        self.assertEqual(len(self.api.sent), 1)
+        self.assertIn("Not sure", self.app.status)
+
+    def test_waiting_filter_and_navigation(self):
+        self.assertEqual(len(self.app.visible()), 2)
+        self.keys("w")
+        self.assertEqual([r["turn"] for r in self.app.visible()], ["you"])
+        self.assertTrue(all(r["waiting"] or r["unread"] for r in self.app.visible()))
+        self.keys("w", "j", "j", "j")
+        self.assertEqual(self.app.sel["chats"], 1)
+        self.keys("q")
+        self.assertTrue(self.app.done)
+
+    def test_price_change_needs_y_and_reports_review(self):
+        self.keys("\t", "p")
+        self.assertEqual(self.app.editor.text, "170")
+        self.keys("\x15", "17a5", "\n")                                  # Ctrl+U clears, letters are ignored
+        title, lines, _ = self.app.pending
+        self.assertIn("price: 170 € -> 175 €", lines)
+        self.assertEqual(self.api.saved, [])
+        self.keys("y")
+        self.assertEqual(self.api.saved, [("1234567890", "175")])
+        self.assertIn("reviewing", self.app.status)
+
+    def test_same_price_saves_nothing(self):
+        self.keys("\t", "p", "\n")
+        self.assertIsNone(self.app.pending)
+        self.assertIn("Nothing changes", self.app.status)
+
+    def test_errors_stay_in_the_app(self):
+        def boom(*a):
+            raise account.SessionExpired("your willhaben session has expired (from Firefox)")
+        self.api.messages = boom
+        self.keys("\n")
+        self.assertEqual(self.app.view, "list")
+        self.assertIn("expired", self.app.status)
+        self.assertFalse(self.app.done)
+
+    def test_message_lines_wrap_and_strip(self):
+        msgs = [{"text": "Hallo <b>du</b>\x1b[2J " + "lang " * 30, "is_mine": False, "created_at": "2026-12-08T18:55:00Z"},
+                {"text": "ok", "is_mine": True, "created_at": "2026-12-08T19:00:00Z"}]
+        lines = self.tui.message_lines(msgs, 40, "Max")
+        self.assertTrue(lines[0][0].startswith("Max  "))
+        self.assertTrue(all(len(t) <= 40 and "\x1b" not in t for t, _ in lines))
+        self.assertIn("me  ", [t for t, _ in lines if t.startswith("me")][0])
 
 
 if __name__ == "__main__":

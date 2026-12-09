@@ -1,7 +1,7 @@
 # CLAUDE.md
 
 `wh`: willhaben.at from the terminal. One Python script (`wh`) plus `profiles.py` (built-in profiles and the TOML
-template engine), `market.py` (kinds of items, spec extractors and market values for find/value/watch), `offer.py` (wh offer's haggling plan in round prices, odds and reply drafts), `account.py` (the logged-in part: browser cookie import, chats, send, own ads, edit), the Claude skill in `skill/willhaben/`, and `test_wh.py`. See the README for commands and install.
+template engine), `market.py` (kinds of items, spec extractors and market values for find/value/watch), `offer.py` (wh offer's haggling plan in round prices, odds and reply drafts), `account.py` (the logged-in part: browser cookie import, chats, send, own ads, edit), `tui.py` (`wh tui`, curses; the App class handles keys without drawing so tests drive it), the Claude skill in `skill/willhaben/`, and `test_wh.py`. See the README for commands and install.
 
 ## Commands
 

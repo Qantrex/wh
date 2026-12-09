@@ -506,7 +506,7 @@ def messages(c, cid, limit=30):
 
 def chat_row(cv):
     ad, who, last = cv.get("ad_info") or {}, cv.get("participant_info") or {}, cv.get("last_message") or {}
-    return {
+    r = {
         "id": cv.get("conversation_id"),
         "turn": "them" if last.get("is_mine") else "you",   # whose move it is
         "unread": cv.get("unseen") or 0,
@@ -519,6 +519,8 @@ def chat_row(cv):
         "at": last.get("timestamp") or cv.get("updated_at"),
         "blocked": bool(cv.get("is_blocked_participant") or cv.get("is_blocked_by_participant")),
     }
+    r["waiting"] = r["turn"] == "you" and not r["blocked"] and r["ad_status"] == "active"   # needs an answer
+    return r
 
 
 def find_conversation(convs, ref):
@@ -840,7 +842,7 @@ def cmd_chats(a):
     c = Client()
     rows = [chat_row(cv) for cv in conversations(c, a.limit)]
     if a.waiting:
-        rows = [r for r in rows if r["turn"] == "you" and not r["blocked"]]
+        rows = [r for r in rows if r["waiting"] or r["unread"]]
     if a.json:
         print(json.dumps(rows, ensure_ascii=False, indent=1))
         return
@@ -852,7 +854,8 @@ def cmd_chats(a):
         print("%-8s  %-4s %3s  %-12s  %-16s  %-30s  %s" % (
             r["id"][:8], r["turn"], r["unread"] or "", when(r["at"]), cut(r["who"], 16),
             cut(r["ad"] + (" (%s €)" % r["price"] if r["price"] else ""), 30), cut(r["last"], 60)))
-    print("\nturn: you = they wrote last, them = you did. `wh chat ID` shows a chat.")
+    print("\nturn: you = they wrote last, them = you did. --waiting: chats on live ads that need an answer, and unread "
+          "ones. `wh chat ID` shows a chat.")
 
 
 def cmd_chat(a):
@@ -875,30 +878,39 @@ def cmd_chat(a):
                               body.replace("\n", "\n" + " " * 16)))
 
 
-def cmd_send(a):
-    msg = sys.stdin.read() if a.text == ["-"] else " ".join(a.text)
-    msg = msg.strip()
+def check_message(row, msg):
+    """The message as it would go out, or AccountError."""
+    msg = (msg or "").strip()
     if not msg:
         raise AccountError("nothing to send")
     if len(msg) > 4000:
         raise AccountError("that's %d characters; keep a chat message under 4000" % len(msg))
-    c = Client()
-    cv = find_conversation(conversations(c, 100), a.chat)
-    r = chat_row(cv)
-    if r["blocked"]:
+    if row["blocked"]:
         raise AccountError("this chat is blocked")
+    return msg
+
+
+def sent_or_raise(status, why, cid):
+    if status == "error":
+        raise AccountError("willhaben refused the message: %s" % why)
+    if status != "sent":
+        raise AccountError("not sure the message went out (%s). Check with `wh chat %s` before sending it again."
+                           % (why, cid[:8]))
+
+
+def cmd_send(a):
+    msg = sys.stdin.read() if a.text == ["-"] else " ".join(a.text)
+    if not msg.strip():
+        raise AccountError("nothing to send")
+    c = Client()
+    r = chat_row(find_conversation(conversations(c, 100), a.chat))
+    msg = check_message(r, msg)
     print("To:   %s\nAd:   %s\nLast: %s %s\n\n%s\n" % (r["who"], r["ad"], "they wrote" if r["turn"] == "you"
                                                        else "you wrote", cut(r["last"], 80), msg))
     if not confirm("Send this message to %s?" % r["who"], a.yes):
         return
-    status, why = send_message(c, r["id"], msg)
-    if status == "sent":
-        print("Sent.")
-    elif status == "error":
-        raise AccountError("willhaben refused the message: %s" % why)
-    else:
-        raise AccountError("not sure the message went out (%s). Check with `wh chat %s` before sending it again."
-                           % (why, r["id"][:8]))
+    sent_or_raise(*send_message(c, r["id"], msg), r["id"])
+    print("Sent.")
 
 
 def cmd_myads(a):
@@ -933,19 +945,8 @@ def cmd_edit(a):
             body = f.read()
     if a.price is None and a.title is None and body is None:
         raise AccountError("nothing to change: give --price, --title or --text-file")
-    if a.price is not None and not 0 <= a.price < 10_000_000:
-        raise AccountError("price out of range")
     c = Client()
-    ad = edit_ad(c, ad_id)
-    new = edit_body(ad, a.price, a.title, body)
-    changes = []
-    if a.price is not None and str(ad.get("price")) != new["price"]:
-        changes.append("price: %s € -> %s €" % (ad.get("price"), new["price"]))
-    if a.title is not None and ad.get("heading") != new["heading"]:
-        changes.append("title: %s\n   -> %s" % (text(ad.get("heading")), new["heading"]))
-    if body is not None and ad.get("description") != new["description"]:
-        changes.append("text (%d -> %d characters):\n%s" % (len(text(ad.get("description"))),
-                                                            len(text(new["description"])), text(new["description"])))
+    ad, new, changes = plan_edit(c, ad_id, a.price, a.title, body)
     if not changes:
         print("Nothing changes: the ad already says that.")
         return
@@ -953,17 +954,41 @@ def cmd_edit(a):
     print("willhaben may check a saved ad again before it's live (usually minutes).")
     if not confirm("Save this change to your ad?", a.yes):
         return
+    print(saved_text(save_and_check(c, ad_id, ad, new)))
+
+
+def plan_edit(c, ad_id, price=None, title=None, body=None):
+    """(the ad as loaded, the body to save, the changes in words). No changes: nothing to save."""
+    if price is not None and not 0 <= price < 10_000_000:
+        raise AccountError("price out of range")
+    ad = edit_ad(c, ad_id)
+    new = edit_body(ad, price, title, body)
+    changes = []
+    if price is not None and str(ad.get("price")) != new["price"]:
+        changes.append("price: %s € -> %s €" % (ad.get("price"), new["price"]))
+    if title is not None and ad.get("heading") != new["heading"]:
+        changes.append("title: %s\n   -> %s" % (text(ad.get("heading")), new["heading"]))
+    if body is not None and ad.get("description") != new["description"]:
+        changes.append("text (%d -> %d characters):\n%s" % (len(text(ad.get("description"))),
+                                                            len(text(new["description"])), text(new["description"])))
+    return ad, new, changes
+
+
+def save_and_check(c, ad_id, ad, new):
+    """Saves, reads the ad back and returns its status; AccountError if what willhaben shows differs."""
     save_ad(c, ad, new)
     after = edit_ad(c, ad_id)
     wrong = [k for k in ("price", "heading", "description") if str(after.get(k)) != str(new[k])
              and not (k == "price" and float(after.get(k) or 0) == float(new[k]))]
     if wrong:
         raise AccountError("saved, but willhaben now shows a different %s: check the ad" % ", ".join(wrong))
-    status = next((r["status"] for r in my_ads(c) if r["id"] == ad_id), None)
+    return next((r["status"] for r in my_ads(c) if r["id"] == str(ad_id)), None)
+
+
+def saved_text(status):
     if status == "passive":
-        print("Saved and checked. willhaben is reviewing the change; the ad is offline until it's done (minutes).")
-    else:
-        print("Saved and checked%s." % (": the ad is %s" % status if status else ""))
+        return "Saved and checked. willhaben is reviewing the change; the ad is offline until it's done (minutes)."
+    return "Saved and checked%s." % (": the ad is %s" % status if status else "")
 
 
 def doctor_lines():
