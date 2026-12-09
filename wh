@@ -54,6 +54,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import profiles  # noqa: E402
 import market  # noqa: E402
 import offer  # noqa: E402
+import account  # noqa: E402
 
 BASE = "https://www.willhaben.at"
 try:
@@ -169,6 +170,7 @@ def https_context():
 
 urllib.request.install_opener(urllib.request.build_opener(
     _SameHostsRedirect, urllib.request.HTTPSHandler(context=https_context())))
+account.UA, account.THROTTLE[0], account.CONTEXT[0] = UA, lambda: wait_turn(), https_context()
 
 
 def unzip(body):
@@ -2774,6 +2776,8 @@ def doctor_checks():
         "found" if shutil.which("claude") else "not found: deal/advise/hunt only work with --no-ai"))
     if not any(shutil.which(t) for t in ("magick", "convert", "sips")):
         add("info", "tools", "no ImageMagick: `wh photos` keeps WebP photos as they are")
+    for level, msg in account.doctor_lines():
+        add(level, "login", msg)
     return out
 
 
@@ -2969,13 +2973,59 @@ def main():
         s.add_argument("--timeout", type=int, default=600, help="seconds to wait for Claude (default 600)")
         s.set_defaults(fn=fn)
 
+    s = sub.add_parser("login", help="use your willhaben login (from Firefox, a Chromium browser, rbw or a pasted "
+                                     "cookie) for chats and own ads; you log in in the browser, never here")
+    s.add_argument("--from", dest="from_", choices=account.BROWSERS + ("paste",),
+                   help="take the login from this browser (default: whichever has one)")
+    s.add_argument("--profile", help="only browser profiles whose path contains this")
+    s.add_argument("--rbw", metavar="ENTRY", help="read the %s cookie from this rbw (Bitwarden) entry on every "
+                                                  "run" % account.COOKIE)
+    s.add_argument("--paste", action="store_true", help="paste the cookie (hidden input), with steps per browser")
+    s.set_defaults(fn=account.cmd_login)
+
+    s = sub.add_parser("logout", help="forget the stored willhaben session (the browser stays logged in)")
+    s.set_defaults(fn=account.cmd_logout)
+
+    s = sub.add_parser("chats", help="your willhaben chats, newest first: whose turn, unread, ad, last message")
+    s.add_argument("--waiting", action="store_true", help="only chats where the other side wrote last")
+    s.add_argument("--limit", type=int, default=30)
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=account.cmd_chats)
+
+    s = sub.add_parser("chat", help="one chat's messages (by id, the start of it, or the ad's id)")
+    s.add_argument("chat")
+    s.add_argument("--limit", type=int, default=30, help="last N messages (default 30)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=account.cmd_chat)
+
+    s = sub.add_parser("send", help="send a message in a chat; shows it first and sends only on yes (--yes when "
+                                    "the user has already approved exactly this text)")
+    s.add_argument("chat")
+    s.add_argument("text", nargs="+", help="the message, or - to read it from stdin")
+    s.add_argument("--yes", action="store_true")
+    s.set_defaults(fn=account.cmd_send)
+
+    s = sub.add_parser("myads", help="your own ads: status, price, views, watchers, end date")
+    s.add_argument("--all", action="store_true", help="also sold, expired and deleted ones")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=account.cmd_myads)
+
+    s = sub.add_parser("edit", help="change your ad's price, title or text; shows the change first and saves only "
+                                    "on yes, then checks it saved")
+    s.add_argument("ad", help="ad ID or link")
+    s.add_argument("--price", type=float)
+    s.add_argument("--title")
+    s.add_argument("--text-file", help="the new ad text: plain text (blank line = new paragraph) or HTML")
+    s.add_argument("--yes", action="store_true")
+    s.set_defaults(fn=account.cmd_edit)
+
     a = ap.parse_args()
     if a.cmd not in ("profiles", "doctor"):
         for path in profiles.TEMPLATE_ERRORS:
             log("wh: skipped the broken template %s (see `wh profiles`)" % os.path.basename(path))
     try:
         a.fn(a)
-    except WhError as e:
+    except (WhError, account.AccountError) as e:
         sys.exit("wh: %s" % e)
     except KeyboardInterrupt:
         sys.exit(130)

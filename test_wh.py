@@ -1,14 +1,19 @@
+import base64
 import gzip
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
 import json
 import re
 import os
+import sqlite3
 import ssl
 import subprocess
 import tempfile
+import time
 import unittest
+import urllib.error
 from unittest import mock
 
 import sys
@@ -18,6 +23,8 @@ os.environ["WH_CONFIG"] = os.path.join(HERE, "no-such-config")   # before the im
 os.environ.pop("WH_TEMPLATES", None)                             # settings or templates
 for k in ("WH_NOTES", "WH_SKILL", "WH_DB", "WH_MODEL"):
     os.environ.pop(k, None)
+os.environ["WH_SESSION"] = os.path.join(HERE, "no-such-dir", "session.json")   # never the real login
+os.environ["WH_BROWSER_HOME"] = os.path.join(HERE, "no-such-home")           # nor the real browsers
 sys.path.insert(0, HERE)
 import profiles  # noqa: E402
 
@@ -25,6 +32,7 @@ loader = importlib.machinery.SourceFileLoader("wh_mod", os.path.join(HERE, "wh")
 spec = importlib.util.spec_from_loader("wh_mod", loader)
 wh = importlib.util.module_from_spec(spec)
 loader.exec_module(wh)
+account = wh.account
 
 
 def next_page(obj):
@@ -2575,6 +2583,425 @@ class OfferDbTests(TmpDbCase):
 def argparse_ns(**kw):
     import argparse
     return argparse.Namespace(**kw)
+
+
+# ---- the logged-in part (account.py): made-up cookies, a fake API, no network ------------------------------------
+
+FAKE = "FAKESESSION0123456789abcdefFAKE"
+
+
+class FakeOpener:
+    """Answers Client requests from a list of (status, body, headers); records each request."""
+    def __init__(self, *answers):
+        self.answers, self.seen = list(answers), []
+
+    def open(self, req, timeout=None):
+        self.seen.append(req)
+        status, body, headers = self.answers.pop(0)
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body)
+        msg = __import__("email.message").message.Message()
+        for k, v in (headers or {}).items():
+            msg[k] = v
+        if status >= 300:
+            raise urllib.error.HTTPError(req.full_url, status, "x", msg, io.BytesIO(body.encode()))
+        resp = FakeResp(body.encode())
+        resp.headers = msg                                            # empty but still a Message
+        return resp
+
+
+class FakeSock:
+    """A socket that has `incoming` ready to read and keeps what was sent."""
+    def __init__(self, incoming=b""):
+        self.incoming, self.sent, self.closed = incoming, b"", False
+
+    def sendall(self, data):
+        self.sent += data
+
+    def recv(self, n):
+        out, self.incoming = self.incoming[:n], self.incoming[n:]
+        return out
+
+    def settimeout(self, t):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+def ws_frame(obj, op=1):
+    data = json.dumps(obj).encode() if not isinstance(obj, bytes) else obj
+    assert len(data) < 126
+    return bytes([0x80 | op, len(data)]) + data
+
+
+def unmask_frames(raw):
+    """The payloads of the masked client frames in raw."""
+    out = []
+    while raw:
+        n, i = raw[1] & 127, 2
+        if n == 126:
+            n, i = int.from_bytes(raw[2:4], "big"), 4
+        mask, data = raw[i:i + 4], raw[i + 4:i + 4 + n]
+        out.append((raw[0] & 15, bytes(b ^ mask[k % 4] for k, b in enumerate(data))))
+        raw = raw[i + 4 + n:]
+    return out
+
+
+class AccountCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.session_path = os.path.join(self.tmp.name, "share", "session.json")
+        self.patches = [mock.patch.object(account, "SESSION", self.session_path),
+                        mock.patch.object(account, "wait", lambda: None),
+                        mock.patch.dict(os.environ, {"WH_BROWSER_HOME": os.path.join(self.tmp.name, "home")})]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.tmp.cleanup()
+
+    def client(self, *answers, session=None):
+        c = account.Client(session or {"source": "paste", "cookie": FAKE})
+        c.opener = FakeOpener(*answers)
+        return c
+
+    def firefox_profile(self, value=FAKE, expiry_ms=None, root=(".mozilla", "firefox")):
+        prof = os.path.join(self.tmp.name, "home", *root, "abcd1234.default-release")
+        os.makedirs(prof, exist_ok=True)
+        con = sqlite3.connect(os.path.join(prof, "cookies.sqlite"))
+        con.execute("CREATE TABLE IF NOT EXISTS moz_cookies (host, name, value, expiry, isHttpOnly, lastAccessed)")
+        con.execute("DELETE FROM moz_cookies")
+        exp = expiry_ms if expiry_ms is not None else int((time.time() + 86400) * 1000)
+        con.execute("INSERT INTO moz_cookies VALUES ('.willhaben.at', 'BBX_JSESSIONID', ?, ?, 1, 0)", (value, exp))
+        con.execute("INSERT INTO moz_cookies VALUES ('.example.com', 'BBX_JSESSIONID', 'other', ?, 1, 0)", (exp,))
+        con.commit()
+        con.close()
+        return prof
+
+
+class AccountCryptoTests(AccountCase):
+    V24 = ("24cf69661dcb0328e05e2dba307cedc9b4cb7de4983133223e3136c4024f0050f777d6c28031239e6765ca9d4e673040657d36d"
+           "f784854d3797f395877c94f7b")   # openssl: sha256(".willhaben.at") + FAKE, key from "peanuts", 1 round
+
+    def test_aes_fips197_vector(self):
+        rk = account._round_keys(bytes(range(16)))
+        out = account.aes_decrypt_block(rk, bytes.fromhex("69c4e0d86a7b0430d8cdb78070b4c55a"))
+        self.assertEqual(out.hex(), "00112233445566778899aabbccddeeff")
+
+    def test_chromium_v24_value_with_host_hash(self):
+        enc = b"v11" + bytes.fromhex(self.V24)
+        self.assertEqual(account.chromium_decrypt(enc, ".willhaben.at", 24, [b"wrong", b"peanuts"], 1), FAKE)
+        self.assertIsNone(account.chromium_decrypt(enc, ".willhaben.at", 24, [b"wrong"], 1))
+        self.assertIsNone(account.chromium_decrypt(enc, ".other.at", 24, [b"peanuts"], 1))   # hash must match
+
+    def test_chromium_old_macos_value(self):
+        enc = b"v10" + bytes.fromhex("c5481a7e9040afa09d972b675d006c400342d41527c66ff0a5eae98be1d62791")
+        self.assertEqual(account.chromium_decrypt(enc, ".willhaben.at", 18, [b"test-keychain-pw"], 1003), FAKE)
+
+    def test_windows_values_are_not_guessed(self):
+        self.assertIsNone(account.chromium_decrypt(b"v20" + b"x" * 48, ".willhaben.at", 24, [b"peanuts"], 1))
+
+    def test_chromium_store_found_and_read(self):
+        prof = os.path.join(self.tmp.name, "home", ".config", "google-chrome", "Default")
+        os.makedirs(prof)
+        con = sqlite3.connect(os.path.join(prof, "Cookies"))
+        con.execute("CREATE TABLE meta (key, value)")
+        con.execute("INSERT INTO meta VALUES ('version', '24')")
+        con.execute("CREATE TABLE cookies (host_key, name, value, encrypted_value, expires_utc)")
+        exp = int((time.time() + 86400 + 11644473600) * 1e6)
+        con.execute("INSERT INTO cookies VALUES ('.willhaben.at', 'BBX_JSESSIONID', '', ?, ?)",
+                    (b"v11" + bytes.fromhex(self.V24), exp))
+        con.commit()
+        con.close()
+        found = account.found_sources()
+        self.assertEqual([(s["source"], s["path"].endswith("Default/Cookies")) for s, _ in found], [("chrome", True)])
+        self.assertGreater(found[0][1], time.time())
+        enc, _, host, ver = account.chromium_row(found[0][0]["path"])
+        self.assertEqual(account.chromium_decrypt(enc, host, ver, [b"peanuts"], 1), FAKE)
+
+
+class AccountSessionTests(AccountCase):
+    def test_parse_cookie(self):
+        self.assertEqual(account.parse_cookie("  %s \n" % FAKE), FAKE)
+        self.assertEqual(account.parse_cookie("BBX_JSESSIONID=%s" % FAKE), FAKE)
+        self.assertEqual(account.parse_cookie("Cookie: a=b; BBX_JSESSIONID=%s; c=d" % FAKE), FAKE)
+        for bad in ("", "short", "a=b; c=d", "x" * 500, "with space inside the value ok"):
+            self.assertIsNone(account.parse_cookie(bad), bad)
+
+    def test_session_file_is_private(self):
+        account.save_session({"source": "paste", "cookie": FAKE})
+        self.assertEqual(os.stat(self.session_path).st_mode & 0o777, 0o600)
+        self.assertEqual(account.load_session()["cookie"], FAKE)
+        account.save_session({"source": "paste", "cookie": FAKE + "2"})   # replacing keeps it private
+        self.assertEqual(os.stat(self.session_path).st_mode & 0o777, 0o600)
+        self.assertEqual(os.listdir(os.path.dirname(self.session_path)), ["session.json"])
+
+    def test_firefox_profile_read_on_every_run(self):
+        prof = self.firefox_profile()
+        found = account.found_sources()
+        self.assertEqual([s for s, _ in found], [{"source": "firefox", "profile": prof}])
+        self.assertAlmostEqual(found[0][1], time.time() + 86400, delta=60)   # milliseconds converted
+        self.firefox_profile(value=FAKE + "NEW")
+        self.assertEqual(account.Client({"source": "firefox", "profile": prof}).value, FAKE + "NEW")
+
+    def test_firefox_on_macos_path(self):
+        prof = self.firefox_profile(root=("Library", "Application Support", "Firefox", "Profiles"))
+        self.assertEqual(account.firefox_profiles(), [prof])
+
+    def test_login_saves_only_a_working_source(self):
+        prof = self.firefox_profile()
+        a = mock.Mock(paste=False, rbw=None, from_=None, profile=None)
+        with mock.patch.object(account, "check", side_effect=account.SessionExpired("x")):
+            with self.assertRaises(account.AccountError) as e:
+                account.cmd_login(a)
+        self.assertIn("expired", str(e.exception))
+        self.assertFalse(os.path.exists(self.session_path))
+        with mock.patch.object(account, "check", return_value=(None, 2)), mock.patch("sys.stdout", io.StringIO()):
+            account.cmd_login(a)
+        self.assertEqual(account.load_session()["profile"], prof)
+        self.assertNotIn("cookie", account.load_session())                # Firefox's is read fresh each run
+
+    def test_rbw_value_read_with_the_cli(self):
+        with mock.patch.object(account, "_run", return_value="BBX_JSESSIONID=%s" % FAKE) as run:
+            c = account.Client({"source": "rbw", "entry": "willhaben session"})
+        self.assertEqual(c.value, FAKE)
+        run.assert_called_with(["rbw", "get", "willhaben session"])
+
+    def test_not_logged_in(self):
+        with self.assertRaises(account.AccountError) as e:
+            account.Client()
+        self.assertIn("wh login", str(e.exception))
+
+    def test_doctor_says_where_the_login_comes_from(self):
+        self.assertIn("not logged in", account.doctor_lines()[0][1])
+        prof = self.firefox_profile()
+        account.save_session({"source": "firefox", "profile": prof})
+        lines = account.doctor_lines()
+        self.assertEqual(lines[0][0], "ok")
+        self.assertIn("Firefox (abcd1234.default-release)", lines[0][1])
+        self.assertIn("valid until", lines[1][1])
+        os.chmod(self.session_path, 0o644)
+        self.assertEqual(account.doctor_lines()[0][0], "warn")
+
+
+class AccountClientTests(AccountCase):
+    def test_expired_session_says_what_to_do(self):
+        c = self.client((401, "", {"wh-location": "/webapi/oauth2/authorization/sso"}))
+        with self.assertRaises(account.SessionExpired) as e:
+            c.json("GET", "/chat-api/v1/counter")
+        self.assertIn("expired", str(e.exception))
+        self.assertIn("wh login --paste", str(e.exception))
+
+    def test_redirect_to_login_is_not_followed(self):
+        c = self.client((307, "", {"Location": "/iad/myprofile/login"}))
+        with self.assertRaises(account.SessionExpired):
+            c.page_props("/iad/myprofile/myadverts")
+        self.assertEqual(len(c.opener.seen), 1)
+
+    def test_firefox_cookie_refreshed_once_after_401(self):
+        prof = self.firefox_profile()
+        c = self.client((401, "", {}), (200, {"unread": 3}, {}), session={"source": "firefox", "profile": prof})
+        self.firefox_profile(value=FAKE + "NEW")                      # the browser renewed its session
+        self.assertEqual(c.json("GET", "/chat-api/v1/counter"), {"unread": 3})
+        self.assertIn(FAKE + "NEW", c.opener.seen[1].get_header("Cookie"))
+
+    def test_cookie_goes_only_to_willhaben(self):
+        c = self.client()
+        for url in ("https://evil.example/webapi", "http://www.willhaben.at/", "https://willhaben.at.evil.example/"):
+            with self.assertRaises(account.AccountError):
+                c.request("GET", url)
+        self.assertEqual(c.opener.seen, [])
+
+    def test_put_sends_csrf_as_header_and_cookie(self):
+        c = self.client((200, next_page({}), {"Set-Cookie": "x-bbx-csrf-token=tok123; Path=/"}), (200, {"ok": 1}, {}))
+        with self.assertRaises(account.AccountError):
+            c.json("PUT", "/iad/bap/edit", {})                        # no token yet
+        c.page_props("/somewhere")
+        c.json("PUT", "/iad/bap/edit", {"a": 1})
+        req = c.opener.seen[1]
+        self.assertEqual(req.get_method(), "PUT")
+        self.assertEqual(req.get_header("X-bbx-csrf-token"), "tok123")
+        self.assertIn("x-bbx-csrf-token=tok123", req.get_header("Cookie"))
+
+
+def fake_conversation(cid="c0ffee00-1111-2222-3333-444455556666", mine=False, ad_id=1234567890):
+    return {"conversation_id": cid, "unseen": 1, "updated_at": "2026-12-08T18:55:00Z",
+            "ad_info": {"id": ad_id, "subject": "Testrad <b>blau</b>", "price_eur": 120, "status": "active"},
+            "participant_info": {"name": "Max\x1b[31m"},
+            "last_message": {"is_mine": mine, "preview": "Ist es noch da?", "timestamp": "2026-12-08T18:55:00Z"}}
+
+
+class AccountChatTests(AccountCase):
+    def test_chat_row_cleans_text_and_says_whose_turn(self):
+        r = account.chat_row(fake_conversation())
+        self.assertEqual((r["turn"], r["who"], r["ad"]), ("you", "Max [31m", "Testrad blau"))
+        self.assertEqual(account.chat_row(fake_conversation(mine=True))["turn"], "them")
+
+    def test_find_conversation(self):
+        convs = [fake_conversation(), fake_conversation("c0ffee11-0000", ad_id=42)]
+        self.assertEqual(account.find_conversation(convs, "42")["conversation_id"], "c0ffee11-0000")
+        self.assertEqual(account.find_conversation(convs, "c0ffee00")["ad_info"]["id"], 1234567890)
+        with self.assertRaises(account.AccountError):
+            account.find_conversation(convs, "c0ffee")                # ambiguous
+        with self.assertRaises(account.AccountError):
+            account.find_conversation(convs, "nope")
+
+    def test_send_needs_yes_without_a_terminal(self):
+        account.save_session({"source": "paste", "cookie": FAKE})
+        a = mock.Mock(chat="c0ffee00", text=["Ja, noch da."], yes=False)
+        with mock.patch.object(account, "conversations", return_value=[fake_conversation()]), \
+                mock.patch.object(account, "ws_connect", side_effect=AssertionError("must not connect")), \
+                mock.patch("sys.stdout", io.StringIO()) as out, mock.patch("sys.stdin", io.StringIO()):
+            account.cmd_send(a)
+        self.assertIn("Not done", out.getvalue())
+        self.assertIn("Ja, noch da.", out.getvalue())
+
+    def test_websocket_send_frame_and_success(self):
+        class ChatServer(FakeSock):                                   # answers the handshake, then the message
+            def sendall(self, data):
+                super().sendall(data)
+                if data.startswith(b"GET "):
+                    key = re.search(rb"Sec-WebSocket-Key: (\S+)", data).group(1)
+                    acc = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+                    self.incoming += b"HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: " + acc + b"\r\n\r\n"
+                elif data[0] & 15 == 1:
+                    rid = json.loads(unmask_frames(data)[0][1])["request_id"]
+                    self.incoming += (ws_frame(b"hi", op=9) +
+                                      ws_frame({"req_type": "send_message", "request_id": rid, "status": "ack"}) +
+                                      ws_frame({"req_type": "send_message", "request_id": rid, "status": "success"}))
+        sock = ChatServer()
+        with mock.patch.object(account, "ws_connect", return_value=sock):
+            self.assertEqual(account.send_message(self.client(), "c0ffee00-1111", "Hallo, ja."), ("sent", None))
+        head, rest = sock.sent.split(b"\r\n\r\n", 1)
+        self.assertIn(b"Cookie: BBX_JSESSIONID=" + FAKE.encode(), head)
+        self.assertIn(b"Host: chat-realtime-web.willhaben.at", head)
+        frames = unmask_frames(rest)
+        sent = json.loads(frames[0][1])
+        self.assertEqual(sent["req_type"], "send_message")
+        self.assertEqual((sent["payload"]["conversation_id"], sent["payload"]["text"]), ("c0ffee00-1111", "Hallo, ja."))
+        self.assertIn((10, b"hi"), frames)                            # the ping was answered with a pong
+        self.assertEqual(frames[-1][0], 8)                            # and the connection closed politely
+        self.assertTrue(sock.closed)
+
+    def test_websocket_401_means_expired(self):
+        sock = FakeSock(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+        with mock.patch.object(account, "ws_connect", return_value=sock):
+            with self.assertRaises(account.SessionExpired):
+                account.send_message(self.client(), "c0ffee00-1111", "Hallo")
+
+    def test_no_answer_looks_in_the_chat_instead_of_resending(self):
+        sock = FakeSock()
+        c = self.client()
+        def handshake(ws, *a):
+            return 101
+        def recv(ws_self):
+            raise TimeoutError()
+        seen = {}
+        def messages(cl, cid, limit=30):
+            return {}, [{"client_message_id": seen["cmid"], "is_mine": True}]
+        def send(ws_self, data, op=1):
+            if op == 1:
+                seen["cmid"] = json.loads(data)["payload"]["client_message_id"]
+                seen["n"] = seen.get("n", 0) + 1
+        with mock.patch.object(account, "ws_connect", return_value=sock), \
+                mock.patch.object(account.WebSocket, "handshake", handshake), \
+                mock.patch.object(account.WebSocket, "recv", recv), mock.patch.object(account.WebSocket, "send", send), \
+                mock.patch.object(account, "messages", messages):
+            self.assertEqual(account.send_message(c, "cid", "Hallo"), ("sent", None))
+        self.assertEqual(seen["n"], 1)
+        with mock.patch.object(account, "ws_connect", return_value=FakeSock()), \
+                mock.patch.object(account.WebSocket, "handshake", handshake), \
+                mock.patch.object(account.WebSocket, "recv", recv), mock.patch.object(account.WebSocket, "send", send), \
+                mock.patch.object(account, "messages", return_value=({}, [])):
+            self.assertEqual(account.send_message(c, "cid", "Hallo")[0], "unknown")
+
+
+def fake_edit_ad(price=175):
+    return {"adId": 1234567890, "heading": "Testbrille mit Akku", "price": price,
+            "description": "<p>Gut erhalten &amp; sauber.</p><ul><li>Akku</li></ul>",
+            "name": "Maxi Muster", "phoneNo": "0660", "phoneNo2": "", "street": "Teststr. 1",
+            "seoMetaData": {}, "productHint": None, "categorySuggestionTracking": {}, "attributes": {"x": 1},
+            "contextLinkList": {"contextLink": [{"id": "selfLinkEdit", "serviceName": "iad",
+                                                 "relativePath": "/bap/edit"}]}}
+
+
+def fake_myads(price="170", status="active"):
+    return next_page({"initialUserAdsList": {"verticalList": [{"advertDetails": [
+        {"id": "1234567890", "description": "Testbrille mit Akku", "advertStatus": {"id": status},
+         "endDate": "2027-01-04T10:00:00Z", "attributes": {"attribute": [
+             {"name": "PRICE", "values": [price]}, {"name": "PAGEVIEWS", "values": ["213"]},
+             {"name": "SEEN_BY_USER_FOLDER_MEMBERS", "values": ["20"]}]}},
+        {"id": "1234567891", "description": "Altes Ding", "advertStatus": {"id": "sold"}, "attributes": {}}]}]}})
+
+
+class AccountAdTests(AccountCase):
+    def test_my_ads(self):
+        rows = account.my_ads(self.client((200, fake_myads(), {})))
+        self.assertEqual(rows[0]["id"], "1234567890")
+        self.assertEqual((rows[0]["price"], rows[0]["views"], rows[0]["watchers"]), ("170", 213, 20))
+        self.assertEqual(rows[1]["status"], "sold")
+
+    def test_edit_body_like_the_form(self):
+        b = account.edit_body(fake_edit_ad(170), price=175)
+        self.assertEqual(b["price"], "175")
+        for k in ("name", "phoneNo", "phoneNo2", "street", "seoMetaData", "productHint", "categorySuggestionTracking"):
+            self.assertNotIn(k, b)
+        self.assertEqual(b["attributes"], {"x": 1})
+        self.assertEqual(account.edit_body(fake_edit_ad(), price=99.5)["price"], "99.50")
+        self.assertEqual(account.edit_body(fake_edit_ad())["price"], "175")
+
+    def test_plain_text_becomes_paragraphs(self):
+        self.assertEqual(account.html_text("Erste Zeile\nzweite <Zeile>\n\nNeuer Absatz & mehr\n"),
+                         "<p>Erste Zeile<br>zweite &lt;Zeile&gt;</p><p>Neuer Absatz &amp; mehr</p>")
+        b = account.edit_body(fake_edit_ad(), body="<p>schon HTML</p>")
+        self.assertEqual(b["description"], "<p>schon HTML</p>")
+
+    def edit_args(self, **kw):
+        return mock.Mock(**dict({"ad": "1234567890", "price": 170.0, "title": None, "text_file": None, "yes": False},
+                                **kw))
+
+    def test_edit_without_yes_saves_nothing(self):
+        account.save_session({"source": "paste", "cookie": FAKE})
+        opener = FakeOpener((200, next_page({"ad": fake_edit_ad()}), {"Set-Cookie": "x-bbx-csrf-token=t"}))
+        with mock.patch.object(account.urllib.request, "build_opener", return_value=opener), \
+                mock.patch("sys.stdout", io.StringIO()) as out, mock.patch("sys.stdin", io.StringIO()):
+            account.cmd_edit(self.edit_args())
+        self.assertIn("price: 175 € -> 170 €", out.getvalue())
+        self.assertIn("Not done", out.getvalue())
+        self.assertEqual([r.get_method() for r in opener.seen], ["GET"])
+
+    def test_edit_saves_and_checks(self):
+        account.save_session({"source": "paste", "cookie": FAKE})
+        opener = FakeOpener((200, next_page({"ad": fake_edit_ad()}), {"Set-Cookie": "x-bbx-csrf-token=t"}),
+                            (200, {"adId": 1234567890}, {}), (200, next_page({"ad": fake_edit_ad(170)}), {}),
+                            (200, fake_myads(), {}))
+        with mock.patch.object(account.urllib.request, "build_opener", return_value=opener), \
+                mock.patch("sys.stdout", io.StringIO()) as out:
+            account.cmd_edit(self.edit_args(yes=True))
+        put = opener.seen[1]
+        self.assertEqual((put.get_method(), put.full_url), ("PUT", "https://www.willhaben.at/webapi/iad/bap/edit"))
+        self.assertEqual(json.loads(put.data)["price"], "170")
+        self.assertIn("Saved and checked", out.getvalue())
+
+    def test_edit_reports_a_save_that_did_not_stick(self):
+        account.save_session({"source": "paste", "cookie": FAKE})
+        opener = FakeOpener((200, next_page({"ad": fake_edit_ad()}), {"Set-Cookie": "x-bbx-csrf-token=t"}),
+                            (200, {"adId": 1234567890}, {}), (200, next_page({"ad": fake_edit_ad(175)}), {}))
+        with mock.patch.object(account.urllib.request, "build_opener", return_value=opener), \
+                mock.patch("sys.stdout", io.StringIO()):
+            with self.assertRaises(account.AccountError) as e:
+                account.cmd_edit(self.edit_args(yes=True))
+        self.assertIn("different price", str(e.exception))
+
+    def test_edit_refuses_someone_elses_ad(self):
+        account.save_session({"source": "paste", "cookie": FAKE})
+        opener = FakeOpener((200, next_page({}), {}))
+        with mock.patch.object(account.urllib.request, "build_opener", return_value=opener):
+            with self.assertRaises(account.AccountError):
+                account.cmd_edit(self.edit_args())
 
 
 if __name__ == "__main__":

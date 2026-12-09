@@ -1,7 +1,7 @@
 # CLAUDE.md
 
 `wh`: willhaben.at from the terminal. One Python script (`wh`) plus `profiles.py` (built-in profiles and the TOML
-template engine), `market.py` (kinds of items, spec extractors and market values for find/value/watch), `offer.py` (wh offer's haggling plan in round prices, odds and reply drafts), the Claude skill in `skill/willhaben/`, and `test_wh.py`. See the README for commands and install.
+template engine), `market.py` (kinds of items, spec extractors and market values for find/value/watch), `offer.py` (wh offer's haggling plan in round prices, odds and reply drafts), `account.py` (the logged-in part: browser cookie import, chats, send, own ads, edit), the Claude skill in `skill/willhaben/`, and `test_wh.py`. See the README for commands and install.
 
 ## Commands
 
@@ -30,6 +30,10 @@ WH_LEAKWORDS=~/.config/wh/leakwords python3 test_wh.py   # also check the skill 
 - Notes: wh writes only `checked`, `updated` and its own `<!-- wh:NAME -->` blocks, re-reading the note right before
   an atomic write (`update_note`). Hidden folders (`.trash`, `.obsidian`) are never read.
 - Be gentle with willhaben: the shared rate limit in `fetch()`/`wait_turn()`, drop to `WH_DELAY` on pushback.
+- **Logged-in part (`account.py`):** the login always happens in the user's browser; never script the login page,
+  captcha or fingerprint check. The cookie goes only to willhaben's hosts, is stored mode 600 outside the repo and is
+  never printed or logged. Sending and saving need `--yes` or a terminal yes; a send is never retried blindly. Tests
+  use made-up cookies and a fake API (`FakeOpener`, `FakeSock`), never a real browser profile or the user's session.
 - Market values: an extractor change in `market.py` gets a test with real-looking titles, and its coverage is
   checked against a real database before committing (share of ads with a key, sample of rejected titles). Ads
   without a clear key get no value rather than a wrong one. Very cheap ads are flagged, never dropped.

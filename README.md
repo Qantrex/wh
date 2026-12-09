@@ -1,6 +1,6 @@
 # wh
 
-willhaben.at from the terminal. It reads the public pages, 4 requests at a time (at most 4 per second), and keeps every ad it sees in a local SQLite database. Claude does the judging on top of that.
+willhaben.at from the terminal. It reads the public pages (and, with `wh login`, your chats and own ads), 4 requests at a time (at most 4 per second), and keeps every ad it sees in a local SQLite database. Claude does the judging on top of that.
 
 ```
 wh search dji fpv goggles v2            # list ads (junk filtered), --md for a note, --json for scripts
@@ -32,6 +32,21 @@ wh hunt Laptop                          # AI: sweep a buy note, Claude writes th
 ```
 
 The AI commands gather the data and ask `claude -p` (no tools, so it only reasons over what wh gives it) with the rules from the `willhaben` skill (`skill/willhaben/` in this repo, installed as `~/.claude/skills/willhaben`): the ground rules from `SKILL.md` plus `buying.md` for `deal` and `hunt`, or `selling.md` for `advise`. An old single-file `SKILL.md` still works (wh takes the matching sections from it), and without an installed skill wh uses the copy in this repo. `--no-ai` prints the data and the task instead, which is what Claude itself uses inside a session.
+
+## Your login: chats and own ads
+
+```
+wh login                                # take the willhaben login from your browser (log in at willhaben.at there first)
+wh chats --waiting                      # chats where the other side wrote last
+wh chat a2b3c4d5                        # one chat's messages
+wh send a2b3c4d5 "Ja, ist noch da."     # shows the message and asks before sending
+wh myads                                # your ads with views and watchers
+wh edit 1041160074 --price 170          # shows the change and asks before saving, then checks it saved
+```
+
+You log in at willhaben.at in your own browser; wh never sees your password. `wh login` takes the session cookie from Firefox (re-read on every run), Chrome, Chromium, Brave, Edge, Vivaldi or Arc (Linux and macOS; on a Mac the Keychain asks once), from an [rbw](https://github.com/doy/rbw) entry (`--rbw ENTRY`), or pasted (`--paste`, which shows where to copy it in each browser, Safari included). The session lasts about 5 days; when it expires wh says so, and you log in again in the browser. `wh doctor` says where the login comes from. Windows browsers are not supported (paste works).
+
+willhaben's terms don't allow automated access, so this could get your account limited. wh only does what you ask, one request at a time with a pause, and never sends or saves without a yes.
 
 ## Market values
 
@@ -100,6 +115,7 @@ If willhaben pushes back (HTTP 403/429/503 or a Cloudflare challenge page), ever
 
 - `wh`: the command (Python 3.11+, standard library only). Linked as `~/.local/bin/wh`.
 - `offer.py`: `wh offer`'s estimate (signals, round prices, the haggling plan with odds, next step, reply drafts), pure Python without network or database.
+- `account.py`: the logged-in part (`login`, `chats`, `chat`, `send`, `myads`, `edit`): cookie import from browsers, willhaben's web API and chat WebSocket.
 - `market.py`: the kinds of items (categories, spec extractors, keys) and the market value maths, pure Python without network or database.
 - `profiles.py`: per-category knowledge that turns ads into comparable specs and filters junk: the built-in profiles (`laptop`, `pc`, `server`, `hue`) and the template engine. A buy note picks one with `wh-profile: laptop`.
 - `templates/example.toml`: a sample template. Your own live in `~/.config/wh/templates/` (see [Templates](#templates)).
@@ -143,6 +159,7 @@ Nothing personal belongs in this repo, and `.gitignore` blocks the usual suspect
 | Your own rules for Claude, over the skill's defaults (e.g. payment, pickup, tone) | `~/.config/wh/rules.md` |
 | Your templates | `~/.config/wh/templates/` |
 | Ads, price history, old exports | `~/.local/share/wh/` |
+| Your willhaben session (`wh login`, mode 600; `wh logout` deletes it) | `~/.local/share/wh/session.json` |
 | Notes | your notes folder |
 
 ```toml
@@ -161,6 +178,7 @@ The AI commands (`deal`, `advise`, `hunt`) are the exception: they send what the
 |---|---|
 | `WH_CONFIG` | `~/.config/wh` |
 | `WH_DB` | `~/.local/share/wh/wh.db` |
+| `WH_SESSION` | `~/.local/share/wh/session.json` |
 | `WH_NOTES` | `notes` in the config, else `~/.local/share/wh/notes` |
 | `WH_SKILL` | `skill` in the config, else `~/.claude/skills/willhaben/SKILL.md` (a file or its folder; `buying.md`/`selling.md` are read next to it) |
 | `WH_TEMPLATES` | extra template directories |
