@@ -3,13 +3,23 @@
 #   curl -fsSL https://raw.githubusercontent.com/Qantrex/wh/main/install.sh | bash
 set -euo pipefail
 
-DIR="${WH_DIR:-$HOME/Projects/wh}"
 REPO="${WH_REPO:-https://github.com/Qantrex/wh}"
 BIN="$HOME/.local/bin"
 CONF="$HOME/.config/wh/config.toml"
+STAMP="$(date +%Y%m%d-%H%M%S)"
 
 say() { printf '\033[1m%s\033[0m\n' "$*"; }
 die() { printf 'wh install: %s\n' "$*" >&2; exit 1; }
+
+# Where wh lives: WH_DIR, else the clone an earlier install linked to ~/.local/bin/wh, else ~/Projects/wh
+DIR="${WH_DIR:-}"
+if [ -z "$DIR" ] && [ -L "$BIN/wh" ]; then
+  old="$(readlink "$BIN/wh")"
+  case "$old" in /*) ;; *) old="$BIN/$old" ;; esac
+  old="$(dirname "$old")"
+  if [ -d "$old/.git" ] && [ -f "$old/skill/willhaben/SKILL.md" ]; then DIR="$old"; fi
+fi
+DIR="${DIR:-$HOME/Projects/wh}"
 
 # git (on a Mac it comes with the Command Line Tools)
 if ! git --version >/dev/null 2>&1; then
@@ -51,11 +61,44 @@ if ! new_python; then
 fi
 
 # the code and the skill
+update() {   # to the newest version; local edits and commits are kept aside, never lost
+  g() { git -C "$DIR" "$@"; }
+  g fetch -q origin || die "could not download the update from $(g remote get-url origin 2>/dev/null || echo "$REPO"). Check the internet connection and run this command again."
+  branch="$(g symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || true)"
+  branch="${branch#origin/}"
+  branch="${branch:-main}"
+  g rev-parse -q --verify "origin/$branch" >/dev/null || die "$DIR has no branch $branch on its remote. Move the folder away and run this command again."
+  kept=""
+  if [ -n "$(g status --porcelain --untracked-files=no)" ]; then
+    g stash push -q -m "wh install $STAMP" && kept="your edits are in \`git stash list\` (wh install $STAMP)"
+  fi
+  if ! g merge-base --is-ancestor HEAD "origin/$branch" 2>/dev/null; then
+    g branch -q "wh-backup-$STAMP" HEAD && kept="${kept:+$kept; }your commits are on branch wh-backup-$STAMP"
+  fi
+  # files you added by hand that the new version brings too (e.g. a copied account.py) would block the update
+  moved=""
+  for f in $(g ls-files --others); do
+    if g cat-file -e "origin/$branch:$f" 2>/dev/null; then
+      mkdir -p "$DIR.local-$STAMP/$(dirname "$f")"
+      mv "$DIR/$f" "$DIR.local-$STAMP/$f"
+      moved=1
+    fi
+  done
+  if [ -n "$moved" ]; then kept="${kept:+$kept; }files you added are in $DIR.local-$STAMP"; fi
+  g checkout -q -B "$branch" "origin/$branch"
+  if [ -n "$kept" ]; then say "Updated over local changes in $DIR: $kept."; fi
+}
+
 if [ -d "$DIR/.git" ]; then
   say "Updating $DIR ..."
-  git -C "$DIR" pull --ff-only -q
+  update
 else
-  [ -e "$DIR" ] && die "$DIR exists but is not a git clone. Move it away or set WH_DIR=/another/path."
+  if [ -e "$DIR" ]; then
+    # an old download without git (e.g. a ZIP from GitHub): keep it aside and get a clone that can update itself
+    [ -f "$DIR/wh" ] || die "$DIR exists but is not wh. Move it away or set WH_DIR=/another/path."
+    mv "$DIR" "$DIR.old-$STAMP"
+    say "Moved your old download of wh to $DIR.old-$STAMP (your settings in ~/.config/wh stay as they are)."
+  fi
   say "Downloading wh to $DIR ..."
   mkdir -p "$(dirname "$DIR")"
   git clone -q "$REPO" "$DIR"
@@ -109,6 +152,11 @@ if [ ! -f "$CONF" ]; then
   say "Wrote $CONF (edit it any time)."
 fi
 
+found="$(command -v wh || true)"
+if [ -n "$found" ] && [ "$found" != "$BIN/wh" ]; then
+  say "Another wh comes first on your PATH: $found. Delete it (it's an old copy), or new terminals keep running it."
+fi
+
 echo
 "$BIN/wh" doctor || true
 echo
@@ -119,6 +167,8 @@ In Claude Code, just ask, for example:
   find me the best deal on 2x16gb ddr4
   is this a good deal: <willhaben link>
   catch up on my willhaben chats
-Chats need the Claude in Chrome extension, with that Chrome logged in to willhaben.
+For your chats and own ads: log in at willhaben.at in your browser, then run
+  wh login      (takes the login from Firefox, Chrome, Brave, Edge ...; --paste for Safari)
+  wh tui        (chats, replies and your ads full-screen)
 To update later, run the same install command again.
 EOF

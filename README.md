@@ -82,7 +82,7 @@ Harder haggling costs deals. Over the backtest's 99k private ads (each estimated
 
 ## Install
 
-One command on macOS or Linux; run it again to update:
+One command on macOS or Linux; run it again to update. It also updates an older install: local edits are kept aside (git stash, a backup branch), and an old download without git is moved to `wh.old-<date>`.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Qantrex/wh/main/install.sh | bash
