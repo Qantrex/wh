@@ -52,6 +52,7 @@ UA = "Mozilla/5.0 (X11; Linux x86_64; rv:130.0) Gecko/20100101 Firefox/130.0"
 
 CONFIG_PATH = os.path.join(os.path.expanduser(os.environ.get("WH_CONFIG", "~/.config/wh")), "config.toml")
 CONFIG_KEYS = {"notes", "skill", "location", "name", "message"}
+OWN_RULES = os.path.join(os.path.dirname(CONFIG_PATH), "rules.md")   # the user's own rules, over the skill's defaults
 
 
 def load_config(path=CONFIG_PATH):
@@ -894,6 +895,16 @@ def skill_rules(kind):
     return "\n\n".join(s for s in (skill_section(text, "Ground rules"), extra.strip()) if s)
 
 
+def own_rules():
+    """The user's own rules from ~/.config/wh/rules.md, marked as overriding the skill's defaults; '' without one."""
+    try:
+        with open(OWN_RULES, encoding="utf-8") as f:
+            text = f.read().strip()
+    except OSError:
+        return ""
+    return "\n\n## The user's own rules (they override the rules above)\n\n" + text if text else ""
+
+
 def run_claude(cmd, prompt, timeout):
     """claude -p in an empty folder of its own, so it never picks up a project's settings, hooks or CLAUDE.md."""
     with tempfile.TemporaryDirectory(prefix="wh-claude-") as d:
@@ -906,7 +917,7 @@ def ask_claude(a, task, data, rules="buy"):
         print(prompt)
         return None
     cmd = ["claude", "-p", "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--output-format", "text",
-           "--append-system-prompt", system_prompt() + skill_rules(rules)]
+           "--append-system-prompt", system_prompt() + skill_rules(rules) + own_rules()]
     if a.model or os.environ.get("WH_MODEL"):
         cmd += ["--model", a.model or os.environ["WH_MODEL"]]
     log("  asking Claude …")
@@ -2701,6 +2712,8 @@ def doctor_checks():
         if "Judging a deal" not in skill_rules("buy") or "Pricing advice" not in skill_rules("sell"):
             add("warn", "skill", "the buying or pricing rules are missing: deal/hunt/advise send less to Claude")
 
+    if os.path.isfile(OWN_RULES):
+        add("ok", "rules", "%s: your own rules, sent with deal/hunt/advise" % short(OWN_RULES))
     add("ok", "templates", "%d built-in profiles, %d template%s" % (
         len(profiles.BUILTIN), len(profiles.TEMPLATES), "" if len(profiles.TEMPLATES) == 1 else "s"))
     for p, err in profiles.TEMPLATE_ERRORS.items():

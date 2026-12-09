@@ -1200,6 +1200,13 @@ class NoteProfileTests(TmpDbCase):
         self.assertRegex(text, r"ok database .*intact, 0 ads")
         self.assertIn("ok tools claude found", text)
         self.assertNotIn("FAIL", text)
+        self.assertNotIn("rules", text)
+        rules = os.path.join(self.tmp.name, "rules.md")
+        with open(rules, "w", encoding="utf-8") as f:
+            f.write("- pickup only\n")
+        checks = self.doctor(NOTES=notes, SKILL=os.path.join(skills, "willhaben", "SKILL.md"), CONFIG_PATH=config,
+                             CONFIG=wh.load_config(config), OWN_RULES=rules)
+        self.assertIn("rules.md: your own rules", "\n".join("%s %s %s" % x for x in checks))
 
     def test_doctor_fails_without_notes_and_warns_without_a_skill(self):
         checks = self.doctor(NOTES=os.path.join(self.tmp.name, "none"), SKILL=os.path.join(self.tmp.name, "SKILL.md"),
@@ -1402,6 +1409,37 @@ class SkillRulesTest(unittest.TestCase):
         self.assertNotIn("BUY-RULE", sell_sys)
         self.assertIn("BUY-RULE", buy_sys)
         self.assertNotIn("SELL-RULE", buy_sys)
+
+    def test_own_rules_file_comes_last_and_overrides(self):
+        self.write_split()
+        own = os.path.join(self.tmp.name, "rules.md")
+        ns = mock.Mock(no_ai=False, model=None, timeout=5)
+        done = subprocess.CompletedProcess([], 0, stdout="ok", stderr="")
+
+        def system(rules):
+            with mock.patch.object(wh, "OWN_RULES", own), mock.patch.object(wh, "log"), \
+                 mock.patch.object(wh.subprocess, "run", return_value=done) as run:
+                wh.ask_claude(ns, "task", "data", rules)
+            cmd = run.call_args[0][0]
+            return cmd[cmd.index("--append-system-prompt") + 1]
+        self.assertNotIn("own rules", system("buy"))                           # no file: nothing added
+        self.write("rules.md", "\n")
+        self.assertNotIn("own rules", system("buy"))                           # an empty file neither
+        self.write("rules.md", "- Shipping with bank transfer is fine for sellers I know.\n")
+        for kind, rule in (("buy", "BUY-RULE"), ("sell", "SELL-RULE")):
+            text = system(kind)
+            self.assertIn("own rules (they override", text)
+            self.assertGreater(text.index("bank transfer"), text.index(rule))
+
+    def test_shipped_skill_has_no_owner_specific_rules(self):
+        d = os.path.dirname(wh.SHIPPED_SKILL)
+        for name in os.listdir(d):
+            with open(os.path.join(d, name), encoding="utf-8") as f:
+                text = f.read()
+            for word in ("owner", "homelab", "used-car"):
+                self.assertNotIn(word, text, name)
+            if name == "SKILL.md":
+                self.assertIn("~/.config/wh/rules.md", text)                  # a session reads the own rules too
 
     def test_commands_ask_for_the_right_kind(self):
         with open(os.path.join(HERE, "wh"), encoding="utf-8") as f:

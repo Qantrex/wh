@@ -140,6 +140,7 @@ Nothing personal belongs in this repo, and `.gitignore` blocks the usual suspect
 | What | Where |
 |---|---|
 | Settings (`notes`, `skill`, `location`, `name`, `message`) | `~/.config/wh/config.toml` |
+| Your own rules for Claude, over the skill's defaults (e.g. payment, pickup, tone) | `~/.config/wh/rules.md` |
 | Your templates | `~/.config/wh/templates/` |
 | Ads, price history, old exports | `~/.local/share/wh/` |
 | Notes | your notes folder |
@@ -152,7 +153,7 @@ name = "Alex"                 # optional: signs wh offer's reply draft
 # message = "Hallo! {pickup} Wären {offer} ok?\nLG {name}"   # optional: your own wording for that reply
 ```
 
-The AI commands (`deal`, `advise`, `hunt`) are the exception: they send what they gather to Claude, including the note, the `location` and the skill's rules. `--no-ai` prints it instead of sending it.
+The AI commands (`deal`, `advise`, `hunt`) are the exception: they send what they gather to Claude, including the note, the `location`, the skill's rules and your `rules.md`. `--no-ai` prints it instead of sending it.
 
 ## Settings
 
