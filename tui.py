@@ -468,6 +468,10 @@ def run(scr, client):
 
 
 def cmd_tui(a):
+    import sys
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise account.AccountError("wh tui needs a terminal: start it in a terminal window, not through a pipe or "
+                                   "Claude's ! prompt (`wh chats` works there)")
     client = account.Client()                            # fails before curses starts when not logged in
     os.environ.setdefault("ESCDELAY", "25")
     curses.wrapper(run, client)

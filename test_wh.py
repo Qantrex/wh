@@ -3124,6 +3124,13 @@ class TuiTests(unittest.TestCase):
         self.assertIn("expired", self.app.status)
         self.assertFalse(self.app.done)
 
+    def test_no_terminal_gives_a_message_not_a_traceback(self):
+        with mock.patch("sys.stdin", io.StringIO()), mock.patch.object(account, "Client") as client:
+            with self.assertRaises(account.AccountError) as e:
+                self.tui.cmd_tui(None)
+        self.assertIn("needs a terminal", str(e.exception))
+        client.assert_not_called()
+
     def test_message_lines_wrap_and_strip(self):
         msgs = [{"text": "Hallo <b>du</b>\x1b[2J " + "lang " * 30, "is_mine": False, "created_at": "2026-12-08T18:55:00Z"},
                 {"text": "ok", "is_mine": True, "created_at": "2026-12-08T19:00:00Z"}]
