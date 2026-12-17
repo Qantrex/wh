@@ -2032,8 +2032,9 @@ def kind_rows(c, name, days=market.VALUE_DAYS, cache=False, shared=False):
     if todo:
         c.executemany("insert or replace into specs values (?,?,?,?)", todo)
         c.commit()
-    if cache:
-        _ROWS[name] = [dict(r) for r in rows]
+    if cache:                                               # the cached list itself: no second copy of 40k+ rows
+        _ROWS[name] = rows
+        return rows if shared else [dict(r) for r in rows]
     return rows
 
 
@@ -2647,18 +2648,33 @@ def cmd_watch(a):
         crawl(c, list(dict.fromkeys(kinds)))
     results, errors, skipped = [], [], []
     budget = getattr(a, "budget", None)
+    kind_of = {w["name"]: k for w, k in zip(todo, kinds)}
     if budget:                                              # least recently run first, so a short budget rotates
         last = {r["watch"]: r["at"] for r in c.execute("select watch, at from watch_runs")}
         todo.sort(key=lambda w: last.get(w["name"]) or "")
+    # Watches of one kind run together and a kind's cached ads are dropped after its last watch, so only one kind is
+    # in memory at a time (all kinds at once passed the agent's 1 GB limit on pi-two in 2026-12).
+    first = {}
+    for i, w in enumerate(todo):
+        first.setdefault(kind_of[w["name"]], i)
+    todo.sort(key=lambda w: first[kind_of[w["name"]]])
+    left = collections.Counter(kind_of[w["name"]] for w in todo)
     t_start = time.monotonic()
     for w in todo:
-        if budget and results + errors and time.monotonic() - t_start > budget:
-            skipped.append(w["name"])                       # not started: the next run does these first
-            continue
+        k = kind_of[w["name"]]
         try:
-            results.append(run_watch(c, w, a.details, record=not a.dry_run))
-        except WhError as e:
-            errors.append(dict(name=w["name"], error=str(e)))
+            if budget and results + errors and time.monotonic() - t_start > budget:
+                skipped.append(w["name"])                   # not started: the next run does these first
+                continue
+            try:
+                results.append(run_watch(c, w, a.details, record=not a.dry_run))
+            except WhError as e:
+                errors.append(dict(name=w["name"], error=str(e)))
+        finally:
+            left[k] -= 1
+            if not left[k]:
+                _ROWS.pop(k, None)
+                _IDX.pop(k, None)
     if skipped:
         log("time budget of %d s used up: %d watch%s not run (%s)" % (
             budget, len(skipped), "" if len(skipped) == 1 else "es", ", ".join(skipped)))

@@ -2008,6 +2008,27 @@ class FindWatchTests(TmpDbCase):
         r = run(None)                                                        # no budget: everything runs
         self.assertEqual((len(ran), r["skipped"]), (3, []))
 
+    def test_watch_run_groups_kinds_and_drops_each_kind_after_its_last_watch(self):
+        c = wh.db()
+        self.addCleanup(c.close)
+        wh.save_watches([dict(name="r1", query="2x16gb ddr4 3200"), dict(name="t1", query="", kind="tv"),
+                         dict(name="r2", query="2x8gb ddr4")])
+        seen = []
+
+        def fake_run(c_, w, details_n, record=True):
+            k = "tv" if w["name"] == "t1" else "ram"
+            seen.append((w["name"], sorted(wh._ROWS)))                      # kinds still cached when it starts
+            wh._ROWS[k] = ["rows"]
+            wh._IDX[k] = "idx"
+            return dict(name=w["name"], deals=[], market=None, query="", wants="", kind=k, below=0.25)
+        wh._ROWS.clear()
+        wh._IDX.clear()
+        with mock.patch.object(wh, "db", return_value=c), mock.patch.object(wh, "run_watch", fake_run), \
+                mock.patch("sys.stdout", io.StringIO()):
+            wh.cmd_watch(argparse_ns(action="run", args=[], json=True, no_crawl=True, dry_run=False, details=0))
+        self.assertEqual(seen, [("r1", []), ("r2", ["ram"]), ("t1", [])])  # ram kept for r2, gone before tv
+        self.assertEqual((wh._ROWS, wh._IDX), ({}, {}))
+
     def test_watch_run_builds_the_market_index_once_per_kind(self):
         c = wh.db()
         self.addCleanup(c.close)
