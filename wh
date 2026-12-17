@@ -1300,7 +1300,7 @@ def market_block(c, d):
     name, ad, est, comps, _, _ = m
     return ("\n\n## Market value (wh, last %d days)\n\nAs %s: %s. Value %s (middle half %s–%s, %d sellers, %s "
             "confidence); this ad is %s against it.%s Ads behind the value:\n%s" % (
-                market.VALUE_DAYS, name, market.label(name, ad["specs"]), euro(est["value"]), euro(est["p25"]),
+                value_days(name), name, market.label(name, ad["specs"]), euro(est["value"]), euro(est["p25"]),
                 euro(est["p75"]), est["n"], est["conf"], pct(1 - d["price"] / est["value"]) if d.get("price") else "?",
                 " As an item of this kind it looks like: %s." % ad["junk"] if ad["junk"] else "",
                 "\n".join("- %s %s %s" % (euro(x["price"]), x["title"], x["url"]) for x in comps)))
@@ -1966,12 +1966,24 @@ def spec_sig(r):
     return hashlib.sha1(raw.encode()).hexdigest()[:16]
 
 
-def kind_rows(c, name, days=market.VALUE_DAYS, cache=False, shared=False):
-    """Every ad of a kind seen in the last `days` days, annotated with its specs (market.specs). cache=True keeps
+# Kinds with so many ads that a shorter value window is enough (and keeps memory in check): phones gain about 4,300 ads
+# a day, so 90 days would mean some 400k ads; 30 days stays near 160k (owner, 2026-12-17). Kept out of market.py so the
+# spec cache (hashed over market.py and profiles.py) stays valid.
+KIND_VALUE_DAYS = {"phone": 30}
+
+
+def value_days(name):
+    return KIND_VALUE_DAYS.get(name, market.VALUE_DAYS)
+
+
+def kind_rows(c, name, days=None, cache=False, shared=False):
+    """Every ad of a kind seen in the last `days` days (default: value_days), annotated with its specs (market.specs). cache=True keeps
     them for the rest of the run (several watches of one kind); copies go out, so callers may change them.
     shared=True (with cache) hands out the cached list itself, for callers that only read (no copy of 40k+ rows)."""
     if cache and name in _ROWS:
         return _ROWS[name] if shared else [dict(r) for r in _ROWS[name]]
+    if days is None:
+        days = value_days(name)
     k = market.KINDS[name]
     since = datetime.fromtimestamp(time.time() - days * 86400, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     rows = [dict(r) for r in c.execute("select * from ads where last_seen >= ? and (%s)" % " or ".join(
@@ -2416,7 +2428,7 @@ def cmd_value(a):
     print("%s → %s: %s" % (label, name, out["specs"] or "?"))
     if not best:
         print("No market value: fewer than %d sellers with the same item in the last %d days." % (
-            market.MIN_SELLERS, market.VALUE_DAYS))
+            market.MIN_SELLERS, value_days(name)))
         return
     print("Market value %s (middle half %s–%s, %d sellers, %s confidence)" % (
         euro(best["value"]), euro(best["p25"]), euro(best["p75"]), best["n"], best["conf"]))
