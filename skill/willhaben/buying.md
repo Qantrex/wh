@@ -20,7 +20,7 @@ Always end with a clear verdict: **good deal / fair / overpriced / walk away**, 
 
 ## Market values (wh find, value, watch)
 
-- The value is the median asking price of the same item over 90 days, one vote per seller (a looser match with too few sellers). Low **confidence** is a hint, not a fact. Asking prices are above selling prices, so 10–15 % below value is only fair.
+- The value is the median asking price of the same item over 90 days (phones: 30 days), one vote per seller (a looser match with too few sellers). Low **confidence** is a hint, not a fact. Asking prices are above selling prices, so 10–15 % below value is only fair.
 - Check that the comparables (`comps`, `wh value <ad>`) are the same item: generation, storage, size, bundle.
 - **Far below value** (over 55 %): a part, a defect the title doesn't say, the wrong model, a scam, or a real bargain. Never drop it for being cheap: read the ad and the photos.
 - **Urgent sales** ("Notverkauf", "muss weg", Umzug): the best chances. Act fast, but check the scam signs above first.
