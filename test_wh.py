@@ -2008,6 +2008,19 @@ class FindWatchTests(TmpDbCase):
         r = run(None)                                                        # no budget: everything runs
         self.assertEqual((len(ran), r["skipped"]), (3, []))
 
+    def test_a_kind_can_have_a_shorter_value_window(self):
+        from datetime import datetime, timedelta, timezone
+        c = wh.db()
+        self.addCleanup(c.close)
+        old = (datetime.now(timezone.utc) - timedelta(days=40)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.fill(c, self.market_ads(), old)                                 # last seen 40 days ago
+        self.fill(c, self.market_ads(start=200), wh.now())
+        self.assertEqual((wh.value_days("phone"), wh.value_days("ram")), (30, market.VALUE_DAYS))
+        self.assertEqual(len(wh.kind_rows(c, "ram")), 14)                    # 90 days: both batches
+        with mock.patch.dict(wh.KIND_VALUE_DAYS, {"ram": 30}):
+            self.assertEqual(len(wh.kind_rows(c, "ram")), 7)                 # 30 days: only the fresh ones
+            self.assertEqual(len(wh.kind_rows(c, "ram", days=400)), 14)      # an explicit window still wins
+
     def test_watch_run_groups_kinds_and_drops_each_kind_after_its_last_watch(self):
         c = wh.db()
         self.addCleanup(c.close)
