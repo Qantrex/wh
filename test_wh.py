@@ -321,10 +321,8 @@ class WhTests(TmpDbCase):
         self.addCleanup(c.close)
         with mock.patch.object(wh, "fetch", return_value=("https://x", "<html>blocked</html>")), \
              mock.patch.object(wh, "log"):
-            ads, found, complete = wh.run_search(c, "https://www.willhaben.at/s?rows=200", pages=2, key="k1")
-        self.assertEqual(ads, [])
-        self.assertEqual(found, 0)
-        self.assertFalse(complete)
+            r = wh.run_searches(c, [("https://www.willhaben.at/s?rows=200", "k1")], pages=2)[0]
+        self.assertEqual((r["ads"], r["found"], r["complete"]), ([], 0, False))
 
     def test_details_preserves_cached_data_and_photos_when_offline(self):
         c = wh.db()
@@ -1865,8 +1863,8 @@ class MarketValueTests(unittest.TestCase):
         self.assertFalse(market.matches({"size": 65}, {}, (45, 55)))
 
 
-class FindWatchTests(TmpDbCase):
-    """find and watch on a database filled through store(), the way crawls fill it."""
+class FindWatchBase(TmpDbCase):
+    """A database filled through store(), the way crawls fill it."""
     RAM = "pc-komponenten/ram-speicher-arbeitsspeicher-5887"
 
     def fill(self, c, ads, at, full=True):
@@ -1894,6 +1892,9 @@ class FindWatchTests(TmpDbCase):
         base.update(kw)
         return argparse_ns(**base)
 
+
+class FindWatchTests(FindWatchBase):
+    """find and watch on that database."""
     def test_old_database_gets_the_new_columns(self):
         import sqlite3
         old = sqlite3.connect(self.db_path)
@@ -3172,6 +3173,210 @@ class TuiTests(unittest.TestCase):
         self.assertTrue(lines[0][0].startswith("Max  "))
         self.assertTrue(all(len(t) <= 40 and "\x1b" not in t for t, _ in lines))
         self.assertIn("me  ", [t for t, _ in lines if t.startswith("me")][0])
+
+
+class SiteTroubleTests(FindWatchBase):
+    """willhaben is down, answers oddly or moved on since the crawl: say so, and never report old or empty results."""
+    DOWN = wh.FetchError("can't fetch: timed out")
+
+    def quiet(self, fn, *a, c=None, fetch=None):
+        """(stdout, stderr) of a command with this database and these fake pages."""
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(wh, "db", return_value=c), mock.patch("sys.stdout", out), mock.patch("sys.stderr", err), \
+                mock.patch.object(wh, "fetch", **(fetch or {"side_effect": self.DOWN})):
+            fn(*a)
+        return out.getvalue(), err.getvalue()
+
+    def open_db(self):
+        c = wh.db()
+        self.addCleanup(c.close)
+        return c
+
+    def test_search_fails_instead_of_showing_no_ads(self):
+        c = self.open_db()
+        a = argparse_ns(words=["rtx"], url=None, min=None, max=None, pages=1, area=None, profile=None, all=False,
+                        limit=10, json=True, md=False)
+        with self.assertRaisesRegex(wh.WhError, "timed out"):
+            self.quiet(wh.cmd_search, a, c=c)
+        with self.assertRaisesRegex(wh.WhError, "timed out"):
+            self.quiet(wh.find_generic, self.args(words=[], no_ai=True, pages=1), c, "sony a7 iii", c=c)
+
+    def note(self):
+        path = os.path.join(self.tmp.name, "Laptop.md")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("---\ntype: buy\nstatus: open\nfor: me\nchecked: 2026-11-01\nsearch:\n  - rtx\n  - gtx\n---\n\n"
+                    "<!-- wh:sweep -->\nthe last good sweep\n<!-- /wh:sweep -->\n")
+        return path
+
+    def test_sweep_keeps_the_last_block_when_nothing_could_be_read(self):
+        c, path = self.open_db(), self.note()
+        a = argparse_ns(notes=[path], pages=1, limit=10, dry_run=False, no_write=False, json=True)
+        with self.assertRaisesRegex(wh.WhError, "nothing"):
+            self.quiet(wh.cmd_sweep, a, c=c)
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("the last good sweep", text)
+        self.assertIn("checked: 2026-11-01", text)
+
+    def test_hunt_stops_when_nothing_could_be_read(self):
+        c, path = self.open_db(), self.note()
+        a = argparse_ns(note=path, pages=1, limit=10, details=0, dry_run=False, no_ai=False, model=None, timeout=5)
+        with mock.patch.object(wh, "ask_claude") as claude, self.assertRaisesRegex(wh.WhError, "timed out"):
+            self.quiet(wh.cmd_hunt, a, c=c)
+        claude.assert_not_called()
+        with open(path, encoding="utf-8") as f:
+            self.assertIn("the last good sweep", f.read())
+
+    def test_an_empty_last_page_after_ads_went_away_is_still_a_complete_read(self):
+        c = self.open_db()
+
+        def pages(url, binary=False):
+            if url.endswith("page=1"):
+                return url, search_page(401, [make_summary(i, "Ad %d" % i, 10) for i in range(1, 201)])
+            if url.endswith("page=2"):
+                return url, search_page(400, [make_summary(i, "Ad %d" % i, 10) for i in range(201, 401)])
+            return url, search_page(400, [])
+        with mock.patch.object(wh, "fetch", side_effect=pages), mock.patch.object(wh, "log"):
+            r = wh.run_searches(c, [("https://www.willhaben.at/s?rows=200", "k")], 5)[0]
+        self.assertEqual((len(r["ads"]), r["complete"], r["error"]), (400, True, None))
+
+    def test_a_category_that_suddenly_reads_as_empty_is_no_full_crawl(self):
+        c = self.open_db()
+        self.fill(c, self.market_ads(), "2026-11-01T00:00:00Z")
+        with mock.patch.object(wh, "fetch", return_value=("u", search_page(0, []))), mock.patch.object(wh, "log"):
+            failed, _, n = wh.crawl(c, ["ram"], full=True)
+        self.assertEqual((len(failed), n), (1, 1))
+        self.assertEqual(wh.last_full_crawl(c, self.RAM), "2026-11-01T00:00:00Z")
+
+    def test_a_price_raised_since_the_crawl_is_no_deal(self):
+        c = self.open_db()
+        self.fill(c, self.market_ads() + [make_summary(900, "G.Skill 2x16GB DDR4 3200", 60, cats="5824;5878;5887"),
+                                          make_summary(901, "Corsair 2x16GB DDR4 3200", 62, cats="5824;5878;5887")], wh.now())
+
+        def ad(url, binary=False):
+            i = int(url.rsplit("=", 1)[1])
+            return url, make_detail_html(i, "2x16GB DDR4 3200", 98 if i == 900 else 62 if i == 901 else 100, images=["x"])
+        out, _ = self.quiet(wh.cmd_find, self.args(words=["2x16gb", "ddr4", "3200"], details=8, max=97), c=c,
+                            fetch={"side_effect": ad})
+        self.assertEqual([d["id"] for d in json.loads(out)["deals"]], [901])
+        out, _ = self.quiet(wh.cmd_find, self.args(words=["2x16gb", "ddr4", "3200"], details=8, all=True), c=c,
+                            fetch={"side_effect": ad})
+        d = next(d for d in json.loads(out)["deals"] if d["id"] == 900)
+        self.assertEqual(d["price"], 98)
+        self.assertLess(d["discount"], 0.1)
+
+    def test_a_sold_ad_does_not_count_as_seen_online(self):
+        c = self.open_db()
+        self.fill(c, [make_summary(5, "Kingston 2x16GB DDR4 3200", 60, cats="5887")], "2026-11-01T00:00:00Z")
+        for status, day in (("sold", "2026-11-01"), ("reserved", wh.now()[:10])):
+            with mock.patch.object(wh, "fetch", return_value=("u", make_detail_html(5, "Kingston", 60, status=status))):
+                wh.details(c, 5, refresh=True)
+            self.assertEqual(c.execute("select last_seen from ads where id=5").fetchone()[0][:10], day)
+
+    def test_odd_ad_page_is_an_error_for_that_ad_only(self):
+        c = self.open_db()
+        odd = next_page({"advertDetails": {"id": "1", "description": "x", "advertStatus": {"id": "active"},
+                                           "attributes": {"attribute": [{"values": ["5"]}]}}})
+        nolabel = make_detail_html(2, "Fine", 50, info=[("Zustand", None)])
+        with mock.patch.object(wh, "fetch", side_effect=[("u", odd), ("u", nolabel)]):
+            got = wh.details_many(c, [1, 2])
+        self.assertIsInstance(got[1], wh.FetchError)
+        self.assertEqual(got[2]["price"], 50)
+
+    def test_value_uses_the_size_in_the_query(self):
+        c = self.open_db()
+        tvs = [make_summary(100 + n, "Samsung QLED TV %d Zoll 4K" % s, p, cats="5882;%s" % market.KINDS["tv"]["ids"][0])
+               for n, (s, p) in enumerate([(43, 200), (43, 210), (43, 190), (43, 205), (43, 195),
+                                           (75, 800), (75, 820), (75, 780), (75, 810), (75, 790)])]
+        self.fill(c, tvs, wh.now())
+        out, _ = self.quiet(wh.cmd_value, self.args(words=["samsung", "qled", "tv", "75", "zoll", "4k"], price=None), c=c)
+        self.assertEqual(json.loads(out)["value"]["value"], 800)
+
+    def test_one_broken_watch_does_not_stop_the_others(self):
+        c = self.open_db()
+        self.fill(c, self.market_ads(), "2026-11-01T00:00:00Z")
+        with open(wh.WATCHES, "w", encoding="utf-8") as f:
+            f.write('[[watch]]\nname = "good"\nquery = "2x16gb ddr4 3200"\n'
+                    '[[watch]]\nname = "conf"\nquery = "2x16gb ddr4 3200"\nconf = "hoch"\n'
+                    '[[watch]]\nname = "below"\nquery = "2x16gb ddr4 3200"\nbelow = "25 %"\n'
+                    '[[watch]]\nname = "max"\nquery = "2x16gb ddr4 3200"\nmax = "90"\n'
+                    '[[watch]]\nname = "kind"\nquery = "irgendwas ganz anderes"\n')
+        out, _ = self.quiet(wh.cmd_watch, argparse_ns(action="run", args=[], json=True, no_crawl=True, dry_run=False,
+                                                      details=0), c=c)
+        r = json.loads(out)
+        self.assertEqual([w["name"] for w in r["watches"]], ["good"])
+        self.assertEqual({e["name"] for e in r["errors"]}, {"conf", "below", "max", "kind"})
+
+    def test_errors_from_the_system_are_one_line(self):
+        env = dict(os.environ, WH_DB=os.path.join(self.tmp.name, "broken.db"))
+        with open(env["WH_DB"], "w") as f:
+            f.write("this is not a database, just some text that is long enough\n" * 20)
+        r = subprocess.run([sys.executable, os.path.join(HERE, "wh"), "history", "1234567"], env=env, capture_output=True,
+                           text=True)
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertIn("wh: ", r.stderr)
+
+    def test_closed_pipe_is_silent(self):
+        r, w = os.pipe()
+        os.close(r)
+        p = subprocess.run([sys.executable, os.path.join(HERE, "wh"), "profiles"], stdout=w, stderr=subprocess.PIPE, text=True)
+        os.close(w)
+        self.assertEqual(p.stderr, "")
+
+    def test_new_price_in_the_text_is_not_an_old_fixed_price(self):
+        keys = lambda t, p: [k for k, *_ in wh.offer.text_flags(t, p)]  # noqa: E731
+        self.assertIn("fix", keys("Fixpreis 200 €. Neupreis: 500 €", 200))
+        self.assertIn("fix", keys("Neupreis war 500 Euro, Fixpreis", 200))
+        self.assertIn("stale_fix", keys("Fixpreis 250 €", 200))
+        self.assertIn("stale_fix", keys("Preis: 250 € fix", 200))
+
+    def test_ad_without_a_price_is_not_saved_with_the_price_none(self):
+        body = account.edit_body(dict(fake_edit_ad(), price=None), title="Neu")
+        self.assertIsNone(body["price"])
+
+    def test_a_message_too_long_for_the_box_says_so_before_it_is_sent(self):
+        import tui
+        s = tui.Screen.__new__(tui.Screen)
+        s.box = lambda h, w, bh, title, attr=0: (0, 0, min(bh, h - 2), min(w - 4, 76))
+        drawn = []
+        s.put = lambda y, x, t, *a: drawn.append(t)
+        app = argparse_ns(pending=("Send?", ["line %d" % i for i in range(40)], None))
+        s.draw_confirm(app, 20, 80)
+        self.assertTrue(any("more lines" in t for t in drawn))
+        self.assertNotIn("line 39", drawn)
+        drawn.clear()
+        s.draw_confirm(app, 60, 80)
+        self.assertIn("line 39", drawn)
+        self.assertFalse(any("more lines" in t for t in drawn))
+
+    def test_a_plus_phone_and_a_1024_gb_drive_are_read_right(self):
+        for t, m in (("Samsung Galaxy S21+ 128GB", "galaxy s21 plus"), ("Samsung S22+", "galaxy s22 plus"),
+                     ("Galaxy S23 plus", "galaxy s23 plus"), ("Samsung Galaxy S21 128GB", "galaxy s21"),
+                     ("Samsung Galaxy A54 5G", "galaxy a54"), ("Samsung Galaxy S20FE", "galaxy s20 fe"),
+                     ("Samsung Galaxy S24 Ultra", "galaxy s24 ultra")):
+            self.assertEqual(market.phone_model(t.lower()), m)
+        self.assertEqual(market.capacity_gb("nvme 1024gb"), market.capacity_gb("nvme 1 tb"))
+        self.assertEqual(market.capacity_gb("ssd 512 gb"), 512)
+
+    def test_a_kit_without_the_unit_counts_when_the_total_agrees(self):
+        self.assertEqual(market.ram_kit("trident z 16gb (2x8) kit - 3600mhz cl16"), (2, 8))
+        self.assertEqual(market.ram_kit("32 gb ddr4 2 x 16"), (2, 16))
+        self.assertIsNone(market.ram_kit("8gb ddr4 2x8 pin"))
+        ad = mad("G.Skill 16GB (2x8) Kit 3600MHz DDR4", 150, body="Module: 2x 16GB")     # the text contradicts the title
+        self.assertEqual(ad["specs"]["kit"], "2x8")
+
+    def test_size_option_takes_one_number(self):
+        for size in ("55", 55, "55 zoll", "55-55"):
+            self.assertEqual(wh.resolve(argparse_ns(kind="tv", size=size), "samsung tv")[2], (55, 55))
+        with self.assertRaisesRegex(wh.WhError, "size"):
+            wh.resolve(argparse_ns(kind="tv", size="gross"), "samsung tv")
+
+    def test_broken_page_data_in_the_logged_in_part(self):
+        c = account.Client.__new__(account.Client)
+        c.request = lambda *a, **k: '<script id="__NEXT_DATA__">{"props": {</script>'
+        with self.assertRaises(account.AccountError):
+            c.page_props("/iad/myprofile/myadverts")
 
 
 if __name__ == "__main__":

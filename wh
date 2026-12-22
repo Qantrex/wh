@@ -515,7 +515,7 @@ def run_searches(c, jobs, pages=5, record=True):
         needed = -(-found // 200)
         for p in range(2, min(pages, needed) + 1):
             rp = rest[(u, p)]
-            if isinstance(rp, tuple) and rp[1]:
+            if isinstance(rp, tuple) and (rp[1] or p > -(-rp[0] // 200)):   # empty is fine once ads went away meanwhile
                 ads.update((a["id"], a) for a in rp[1])
             else:
                 errors.append("page %d: %s" % (p, rp if isinstance(rp, FetchError) else "no ads"))
@@ -535,12 +535,23 @@ def run_searches(c, jobs, pages=5, record=True):
 
 
 def run_search(c, url, pages=5, key=None, record=True):
-    """run_searches() for one search. Returns (ads, rows_found, complete)."""
+    """run_searches() for one search. Returns (ads, rows_found, complete); raises when nothing could be read, since an
+    empty list would look like "no such ads"."""
     r = run_searches(c, [(url, key)], pages, record)[0]
+    if r["error"] and not r["ads"]:
+        raise FetchError(r["error"])
     return r["ads"], r["found"], r["complete"]
 
 
 def fetch_detail(i, prev):
+    """read_detail(), with a FetchError for an ad page in a shape wh doesn't know, so one odd ad never ends a run."""
+    try:
+        return read_detail(i, prev)
+    except (KeyError, TypeError, ValueError, AttributeError) as e:
+        raise FetchError("can't read the page of ad %d (%s: %s)" % (i, type(e).__name__, e))
+
+
+def read_detail(i, prev):
     """The full ad page as a dict, without touching the database. A gone ad keeps what was known, as 'offline'."""
     final, h = fetch("%s/iad/object?adId=%d" % (BASE, i))
     if h and '<script id="__NEXT_DATA__"' not in h:            # an error or changed page, not a gone ad
@@ -556,7 +567,7 @@ def fetch_detail(i, prev):
         info = []
         for grp in ad.get("attributeInformation") or []:
             label = (grp.get("treeAttributeElement") or {}).get("label")
-            vals = ", ".join(v.get("label", "") for v in grp.get("values") or [])
+            vals = ", ".join(v["label"] for v in grp.get("values") or [] if v.get("label"))
             if label and vals:
                 info.append("%s: %s" % (label, vals))
         imgs = (ad.get("advertImageList") or {}).get("advertImage") or []
@@ -572,13 +583,18 @@ def fetch_detail(i, prev):
     return d
 
 
+CLOSED = ("offline", "sold", "deleted", "inactive", "expired")   # an ad page's status when nobody can buy it any more
+
+
 def save_detail(c, d, t):
     i = d["id"]
     if d["status"] != "offline" and d.get("price") is not None:
         last = c.execute("select price from prices where id=? order by seen desc, rowid desc limit 1", (i,)).fetchone()
         if last is None or last["price"] != d["price"]:
             c.execute("insert into prices values (?,?,?)", (i, d["price"], t))
-        c.execute("update ads set price=?, last_seen=? where id=?", (d["price"], t, i))
+        c.execute("update ads set price=? where id=?", (d["price"], i))
+        if d["status"] not in CLOSED:                       # last_seen means "was online then"
+            c.execute("update ads set last_seen=? where id=?", (t, i))
     c.execute("insert or replace into details values (?,?,?)", (i, t, json.dumps(d, ensure_ascii=False)))
 
 
@@ -1153,7 +1169,8 @@ def sweep_plan(c, path, props):
                                           and ("/" in s or re.fullmatch(r"[a-z0-9-]+-\d{3,}", s)))
         url = search_url(url=s) if is_url else search_url(s)
         key = "note:%s:%s" % (name_of(path), url)
-        last = c.execute("select run, at from runs where key=? order by run desc limit 1", (key,)).fetchone()
+        last = c.execute("select run, at from runs where key=? and (complete=1 or found>0) order by run desc limit 1",
+                         (key,)).fetchone()                 # a run that read nothing is no sweep to compare with
         full = c.execute("select run from runs where key=? and complete=1 order by run desc limit 1", (key,)).fetchone()
         seen = {r["id"] for r in c.execute("select distinct h.id from hits h join runs r on r.run=h.run"
                                            " where r.key=?", (key,))}
@@ -1208,7 +1225,7 @@ def sweep_report(c, plan, fetched, limit, detail_count=0):
             d = got[x["id"]]
             if isinstance(d, FetchError):
                 continue
-            if d["status"] in ("offline", "sold", "deleted", "inactive"):
+            if d["status"] in CLOSED:
                 closed[x["id"]] = d["status"]
                 continue
             x["descr"] = d["descr"]
@@ -1270,11 +1287,20 @@ def ad_json(a, profile=None, was=None):
     return d
 
 
+def nothing_read(fetched):
+    """Why none of these searches could be read, else None. Then there is no sweep: a note keeps its last block."""
+    if fetched and all(r["error"] and not r["ads"] for r in fetched):
+        return "nothing could be read (%s)" % fetched[0]["error"]
+
+
 def sweep_note(c, path, props, pages, limit, detail_count=0, record=True):
     """Run a note's searches; returns (markdown block, shortlist, all good ads, market line). record=False (dry runs)
     leaves no run behind, so the next real sweep still compares with the last real one."""
     plan = sweep_plan(c, path, props)
     fetched = run_searches(c, [(x["url"], x["key"]) for x in plan["items"]], pages, record)
+    why = nothing_read(fetched)
+    if why:
+        raise FetchError(why)
     return sweep_report(c, plan, fetched, limit, detail_count)
 
 
@@ -1297,8 +1323,16 @@ def cmd_sweep(a):
     jobs = [(x["url"], x["key"]) for plan in plans for x in plan["items"]]
     log("%d notes, %d searches:" % (len(todo), len(jobs)))
     fetched = iter(run_searches(c, jobs, a.pages, record=not a.dry_run))   # one queue for every note
+    read = 0
     for (f, text, p), plan in zip(todo, plans):
-        block, short, good, mk = sweep_report(c, plan, [next(fetched) for _ in plan["items"]], a.limit)
+        got = [next(fetched) for _ in plan["items"]]
+        why = nothing_read(got)
+        if why:
+            report.append(dict(note=name_of(f), path=f, error=why))
+            (log if a.json else print)("%s: skipped: %s" % (name_of(f), why))
+            continue
+        read += 1
+        block, short, good, mk = sweep_report(c, plan, got, a.limit)
         if a.json:
             report.append(dict(note=name_of(f), path=f, **plan["report"]))
         if not (a.dry_run or a.no_write):
@@ -1314,6 +1348,8 @@ def cmd_sweep(a):
                 print("  " + line[2:])
     if a.json:
         print(json.dumps(dict(at=now(), dry_run=bool(a.dry_run), notes=report), ensure_ascii=False, indent=1))
+    if todo and not read:
+        raise WhError("sweep read nothing: no search of any note worked (is willhaben reachable, or did the site change?)")
 
 
 def ad_market(c, d):
@@ -1944,8 +1980,10 @@ def crawl(c, kinds, full=None, max_pages=400, budget=None):
         for p in whole:                     # one category at a time and stored right away: memory stays at the biggest one
             t = now()
             r = run_searches(c, [(search_url(url=p), None)], max_pages, record=False)[0]
-            if r["error"] and not r["ads"]:                 # nothing read: not a crawl, so nothing is recorded
-                failed.append(p)
+            if not r["ads"]:                                # nothing read: not a crawl, so nothing is recorded (these
+                failed.append(p)                            # categories are never empty, whatever the page says)
+                if not r["error"]:
+                    log("  %s: the page shows no ads at all, not counted as a crawl" % p.rsplit("/", 1)[-1])
             else:
                 if r["error"]:
                     partial.append(p)
@@ -2074,6 +2112,10 @@ def seller_flags(d):
     return flags
 
 
+def in_range(price, pmin, pmax):
+    return (pmin is None or price >= pmin) and (pmax is None or price <= pmax)
+
+
 def find_deals(c, name, want, size=None, pmin=None, pmax=None, states=(), details_n=8, only=None, cache=False):
     """Online ads of a kind that match `want` (market.matches), each with its market value, discount and the ads
     behind the value, best deal first. The top `details_n` get their full ad checked (status, description, seller).
@@ -2093,7 +2135,7 @@ def find_deals(c, name, want, size=None, pmin=None, pmax=None, states=(), detail
             continue
         if not cut and hours_since(r["last_seen"]) > 30:
             continue
-        if (pmin is not None and r["price"] < pmin) or (pmax is not None and r["price"] > pmax):
+        if not in_range(r["price"], pmin, pmax):
             continue
         if only is not None and r["id"] not in only:
             continue
@@ -2112,6 +2154,7 @@ def find_deals(c, name, want, size=None, pmin=None, pmax=None, states=(), detail
     if details_n:
         top = [r for r in cands if r["score"] is not None][:details_n]
         got = details_many(c, [r["id"] for r in top])
+        seen_price = {r["id"]: r["price"] for r in top}
         for r in top:
             d = got.get(r["id"])
             if isinstance(d, FetchError) or d is None:
@@ -2123,13 +2166,15 @@ def find_deals(c, name, want, size=None, pmin=None, pmax=None, states=(), detail
                      seller_since=d.get("seller_since"), seller_ads=d.get("seller_ads"),
                      first_published=d.get("first_published"), photos=len(d.get("images") or []),
                      price=d["price"] if d.get("price") else r["price"])
-            before = dict(r["specs"])
+            before = (dict(r["specs"]), seen_price[r["id"]])
             market.specs(r, name)                          # again, now with the full description
             if not r["junk"] and not market.matches(r["specs"], want, size):
                 r["junk"] = "full ad doesn't match (%s)" % market.label(name, r["specs"])
+            if not r["junk"] and not in_range(r["price"], pmin, pmax):
+                r["junk"] = "costs %s now" % euro(r["price"])
             if r["junk"]:
                 continue
-            if r["specs"] != before:
+            if (r["specs"], r["price"]) != before:         # a price changed since the crawl changes the discount too
                 rate(r)
             r["flags"] = r.get("flags", []) + seller_flags(d)
             r["checked"] = True
@@ -2213,10 +2258,18 @@ def resolve(a, query):
     want = market.query_specs(query, name)
     size = None
     if name in ("tv", "monitor"):                       # a size in a find is a range: 45-55, or 55 → 55-55
-        size = market.size_range(a.size or query) if (a.size or market.size_range(query)) else None
+        asked = str(a.size or "").strip()               # a watch may have it as a number
+        size = market.size_range(asked + (" zoll" if asked.isdigit() else "") if asked else query)
+        if asked and not size:
+            raise WhError("can't read the size %r; use e.g. 55 or 45-55" % a.size)
         one = want.pop("size", None)
         size = size or ((one, one) if one else None)
     return name, want, size
+
+
+def with_size(want, size):
+    """The wanted specs with their size, when it's one size and not a range: a 75" TV isn't worth a 43" one's price."""
+    return dict(want, size=size[0]) if size and size[0] == size[1] else want
 
 
 # ---- items outside the kinds: Claude names the product in each ad ----------------------------------------------
@@ -2333,8 +2386,9 @@ def find_generic(a, c, query):
             est.update(level=("product",), key=(want,))
         x["est"] = est
         x.update(market.deal(x, est))
-    same = [x for x in same if (a.min is None or x["price"] >= a.min) and (a.max is None or x["price"] <= a.max)]
-    same.sort(key=lambda r: (r["score"] is None, market.odd(r), -(r["score"] or 0), r["price"]))
+    same = [x for x in same if in_range(x["price"], a.min, a.max)]
+    rank = lambda r: (r["score"] is None, market.odd(r), -(r["score"] or 0), r["price"])  # noqa: E731
+    same.sort(key=rank)
     if a.details:
         top = [r for r in same if r["score"] is not None][:a.details]
         got = details_many(c, [r["id"] for r in top])
@@ -2348,11 +2402,18 @@ def find_generic(a, c, query):
             r.update(descr=d["descr"], seller_name=d.get("seller"), seller_since=d.get("seller_since"),
                      seller_ads=d.get("seller_ads"), photos=len(d.get("images") or []),
                      first_published=d.get("first_published"), checked=True)
+            if d.get("price") and d["price"] != r["price"]:   # changed since the search
+                r["price"] = d["price"]
+                r.update(market.deal(r, r["est"]))
+                if not in_range(r["price"], a.min, a.max):
+                    r["junk"] = "costs %s now" % euro(r["price"])
+                    continue
             r["flags"] = r.get("flags", []) + seller_flags(d)
             bad = profiles.bad_match(market.full_text(r))
             if bad:
                 r["junk"] = "says '%s'" % bad
         same = [r for r in same if not r.get("junk")]
+        same.sort(key=rank)
     mark_near(same, area(a.area))
     by_id = {x["id"]: x for x in same}
     for r in same:
@@ -2390,7 +2451,7 @@ def cmd_find(a):
     if not a.no_crawl:
         crawl(c, [name])
     cands, rows, idx = find_deals(c, name, want, size, a.min, a.max, area(a.area), a.details)
-    own = market.value_of(idx, name, want) if want else None
+    own = market.value_of(idx, name, with_size(want, size)) if want else None
     shown = [r for r in cands if a.all or (r["score"] is not None and r["discount"] >= a.below)][:a.limit]
     head = dict(query=query, kind=name, wants=market.label(name, want) or "any", size=size,
                 market=dict(value=own["value"], p25=own["p25"], p75=own["p75"], n=own["n"], conf=own["conf"],
@@ -2444,7 +2505,8 @@ def cmd_value(a):
     else:
         if not a.kind and not market.guess_kind(target):
             a.kind = kind_from_db(c, target)
-        name, want, _ = resolve(a, target)
+        name, want, size = resolve(a, target)
+        want = with_size(want, size)
         label, exclude = target, None
     if not a.no_crawl:
         crawl(c, [name])
@@ -2594,6 +2656,8 @@ def run_watch(c, w, details_n, record=True):
     name, want, size = resolve(q, w["query"])
     below = float(w.get("below", 0.25))
     order = ["low", "medium", "high"]
+    if w.get("conf", "medium") not in order:
+        raise WhError("conf is %r; use low, medium or high" % w["conf"])
     min_conf = order.index(w.get("conf", "medium"))
     t0 = now()
     since, strict = changed_since(c, w["name"], name)
@@ -2612,7 +2676,7 @@ def run_watch(c, w, details_n, record=True):
                                       details_n, only={r["id"] for r in fresh}, cache=True)
         fresh = [r for r in cands if r["score"] is not None and r["discount"] >= below
                  and order.index(r["est"]["conf"]) >= min_conf]
-    own = market.value_of(idx, name, want) if want else None
+    own = market.value_of(idx, name, with_size(want, size)) if want else None
     if record:
         c.executemany("insert or replace into alerts values (?,?,?,?)", [(w["name"], r["id"], r["price"], t0) for r in fresh])
         c.execute("insert or replace into watch_runs values (?,?)", (w["name"], t0))
@@ -2653,14 +2717,19 @@ def cmd_watch(a):
     if not todo:
         raise WhError("no watches to run (%s)" % WATCHES)
     c = db()
-    kinds = []
-    for w in todo:
-        kinds.append(resolve(argparse.Namespace(kind=w.get("kind"), size=w.get("size")), w["query"])[0])
+    results, errors, skipped, kind_of = [], [], [], {}
+    for w in todo:                                          # a watch with a mistake in it is reported, the others run
+        try:
+            for k in ("min", "max", "below"):
+                if w.get(k) is not None and (isinstance(w[k], bool) or not isinstance(w[k], (int, float))):
+                    raise WhError("%s is %r; it must be a number" % (k, w[k]))
+            kind_of[w["name"]] = resolve(argparse.Namespace(kind=w.get("kind"), size=w.get("size")), w["query"])[0]
+        except WhError as e:
+            errors.append(dict(name=w["name"], error=str(e)))
+    todo = [w for w in todo if w["name"] in kind_of]
     if not a.no_crawl:
-        crawl(c, list(dict.fromkeys(kinds)))
-    results, errors, skipped = [], [], []
+        crawl(c, list(dict.fromkeys(kind_of.values())))
     budget = getattr(a, "budget", None)
-    kind_of = {w["name"]: k for w, k in zip(todo, kinds)}
     if budget:                                              # least recently run first, so a short budget rotates
         last = {r["watch"]: r["at"] for r in c.execute("select watch, at from watch_runs")}
         todo.sort(key=lambda w: last.get(w["name"]) or "")
@@ -2675,7 +2744,7 @@ def cmd_watch(a):
     for w in todo:
         k = kind_of[w["name"]]
         try:
-            if budget and results + errors and time.monotonic() - t_start > budget:
+            if budget and w is not todo[0] and time.monotonic() - t_start > budget:
                 skipped.append(w["name"])                   # not started: the next run does these first
                 continue
             try:
@@ -3057,7 +3126,15 @@ def main():
             log("wh: skipped the broken template %s (see `wh profiles`)" % os.path.basename(path))
     try:
         a.fn(a)
+        sys.stdout.flush()
     except (WhError, account.AccountError) as e:
+        sys.exit("wh: %s" % e)
+    except BrokenPipeError:                                 # `wh … | head`: the reader has what it wanted
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(141)
+    except sqlite3.Error as e:
+        sys.exit("wh: database %s: %s (`wh doctor` checks it)" % (DB, e))
+    except OSError as e:
         sys.exit("wh: %s" % e)
     except KeyboardInterrupt:
         sys.exit(130)

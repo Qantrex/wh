@@ -136,6 +136,10 @@ def ram_kit(t):
             n, s = int(m.group(ni)), int(m.group(si))
             if 1 <= n <= 8 and s in RAM_SIZES:
                 return n, s
+    for m in re.finditer(r"\b([248])\s*[x×*]\s*(\d{1,2})\b", t):        # "16gb (2x8) kit": only if the total agrees
+        n, s = int(m.group(1)), int(m.group(2))
+        if s in RAM_SIZES and re.search(r"\b%d\s*gb" % (n * s), t):
+            return n, s
     return None
 
 
@@ -370,7 +374,8 @@ def capacity_gb(t):
     m = re.search(r"\b(\d{1,2}(?:[.,]\d{1,2})?)\s*tb\b|\b(\d{2,4})\s*gb\b", t)
     if not m:
         return None
-    return int(float(m.group(1).replace(",", ".")) * 1000) if m.group(1) else int(m.group(2))
+    gb = int(float(m.group(1).replace(",", ".")) * 1000) if m.group(1) else int(m.group(2))
+    return {1024: 1000, 2048: 2000, 4096: 4000}.get(gb, gb)            # "1024 GB" is a 1 TB drive
 
 
 @kind("disk", "SSDs and hard drives", ["festplatten-speicherkarten/interne-festplatten-5869"],
@@ -611,7 +616,7 @@ def phone_model(t):
             gen = "se3" if re.search(r"se\s*(?:\(?\s*2022|3\.?\s*gen|3rd)", t) else (
                 "se2" if re.search(r"se\s*(?:\(?\s*2020|2\.?\s*gen|2nd)", t) else "se")
         return "iphone %s%s" % (gen, " " + var if var else "")
-    m = re.search(r"\b(?:galaxy\s*)?(s|a|m|note|z\s*fold|z\s*flip)\s*(\d{1,2})\s*(ultra|plus|\+|fe|lite|edge)?\b", t)
+    m = re.search(r"\b(?:galaxy\s*)?(s|a|m|note|z\s*fold|z\s*flip)\s*(\d{1,2})\s*((?:ultra|plus|fe|lite|edge)\b|\+|\b)", t)
     if m and (re.search(r"galaxy|samsung", t) or m.group(1) in ("s", "note")):
         if m.group(1) in ("a", "m") and not re.search(r"galaxy|samsung", t):
             return None

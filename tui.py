@@ -440,7 +440,10 @@ class Screen:
         for ln in lines:
             wrapped += textwrap.wrap(ln, bw - 4) or [""]
         y0, x0, bh, bw = self.box(h, w, len(wrapped) + 5, title, WARN)
-        for i, ln in enumerate(wrapped[:bh - 4]):
+        room = max(bh - 4, 1)
+        if len(wrapped) > room:                             # never let a cut text look like all of it
+            wrapped[room - 1:] = ["… %d more lines" % (len(wrapped) - room + 1)]
+        for i, ln in enumerate(wrapped):
             self.put(y0 + 1 + i, x0 + 2, ln, WHITE)
         self.put(y0 + bh - 2, x0 + 2, "y: yes   n: no", WARN, curses.A_BOLD)
 

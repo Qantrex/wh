@@ -32,7 +32,7 @@ LOWERED = re.compile(r"\b(?:preis\s+(?:reduziert|gesenkt|herabgesetzt)|(?:jetzt|
                      r"reduziert|preissenkung|stark\s+reduziert)\b", re.I)
 PICKUP_ONLY = re.compile(r"\b(?:nur|ausschließlich|ausschliesslich)\s+(?:selbst)?abholung|kein\s+versand|"
                          r"versand\s+nicht\s+möglich|abholung\s+only\b", re.I)
-STATED = re.compile(r"(?:preis\s*:?\s*|vb\s*|fix\s*preis\s*:?\s*)(?:€\s*)?(\d[\d.]*)\s*(?:€|eur\w*)?\s*(fix|vb)?|"
+STATED = re.compile(r"\b(?:(?:verkaufs|end)?preis\s*:?\s*|vb\s*|fix\s*preis\s*:?\s*)(?:€\s*)?(\d[\d.]*)\s*(?:€|eur\w*)?\s*(fix|vb)?|"
                     r"(\d[\d.]*)\s*(?:€|eur\w*)?\s*(fix|vb)\b", re.I)
 
 

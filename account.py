@@ -468,7 +468,10 @@ class Client:
         m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', h, re.S)
         if not m:
             raise AccountError("unexpected page from willhaben for %s" % path)
-        return json.loads(m.group(1))["props"]["pageProps"]
+        try:
+            return json.loads(m.group(1))["props"]["pageProps"]
+        except (ValueError, KeyError, TypeError) as e:
+            raise AccountError("can't read willhaben's page data for %s (%s)" % (path, type(e).__name__))
 
 
 # ---- chats --------------------------------------------------------------------------------------------------------
@@ -722,7 +725,8 @@ def edit_body(ad, price=None, title=None, body=None):
     """The JSON the edit form PUTs: the loaded ad minus what the form leaves out, the price as a string."""
     out = {k: v for k, v in ad.items() if k not in DROP}
     p = ad.get("price") if price is None else price
-    out["price"] = ("%d" % p if float(p) == int(p) else "%.2f" % p) if isinstance(p, (int, float)) else str(p)
+    out["price"] = (("%d" % p if float(p) == int(p) else "%.2f" % p) if isinstance(p, (int, float))
+                    else p if p is None else str(p))        # an ad without a price stays without one
     if title is not None:
         out["heading"] = title
     if body is not None:
@@ -979,7 +983,7 @@ def save_and_check(c, ad_id, ad, new):
     save_ad(c, ad, new)
     after = edit_ad(c, ad_id)
     wrong = [k for k in ("price", "heading", "description") if str(after.get(k)) != str(new[k])
-             and not (k == "price" and float(after.get(k) or 0) == float(new[k]))]
+             and not (k == "price" and float(after.get(k) or 0) == float(new[k] or 0))]
     if wrong:
         raise AccountError("saved, but willhaben now shows a different %s: check the ad" % ", ".join(wrong))
     return next((r["status"] for r in my_ads(c) if r["id"] == str(ad_id)), None)
