@@ -3265,6 +3265,22 @@ class SiteTroubleTests(FindWatchBase):
         self.assertEqual(d["price"], 98)
         self.assertLess(d["discount"], 0.1)
 
+    def test_a_price_cut_after_the_cached_full_ad_counts(self):
+        c = self.open_db()
+        cut = make_summary(900, "G.Skill 2x16GB DDR4 3200", 100, cats="5824;5878;5887")
+        self.fill(c, self.market_ads() + [cut], "2026-11-01T00:00:00Z")
+
+        def ad(url, binary=False):
+            return url, make_detail_html(int(url.rsplit("=", 1)[1]), "2x16GB DDR4 3200", 100, images=["x"])
+        with mock.patch.object(wh, "fetch", side_effect=ad):
+            wh.details_many(c, [900])                                  # cached at 100, the next crawl sees 55
+        self.fill(c, self.market_ads() + [
+            make_summary(900, "G.Skill 2x16GB DDR4 3200", 55, cats="5824;5878;5887")], wh.now())
+        self.assertEqual(c.execute("select price from ads where id=900").fetchone()[0], 55)
+        out, _ = self.quiet(wh.cmd_find, self.args(words=["2x16gb", "ddr4", "3200"], details=8, max=60), c=c,
+                            fetch={"side_effect": ad})
+        self.assertEqual([(d["id"], d["price"]) for d in json.loads(out)["deals"]], [(900, 55)])
+
     def test_a_sold_ad_does_not_count_as_seen_online(self):
         c = self.open_db()
         self.fill(c, [make_summary(5, "Kingston 2x16GB DDR4 3200", 60, cats="5887")], "2026-11-01T00:00:00Z")
@@ -3329,6 +3345,7 @@ class SiteTroubleTests(FindWatchBase):
         self.assertIn("fix", keys("Fixpreis 200 €. Neupreis: 500 €", 200))
         self.assertIn("fix", keys("Neupreis war 500 Euro, Fixpreis", 200))
         self.assertIn("stale_fix", keys("Fixpreis 250 €", 200))
+        self.assertIn("stale_fix", keys("Festpreis: 250 Euro", 200))
         self.assertIn("stale_fix", keys("Preis: 250 € fix", 200))
 
     def test_ad_without_a_price_is_not_saved_with_the_price_none(self):
@@ -3349,6 +3366,12 @@ class SiteTroubleTests(FindWatchBase):
         s.draw_confirm(app, 60, 80)
         self.assertIn("line 39", drawn)
         self.assertFalse(any("more lines" in t for t in drawn))
+
+    def test_a_plus_sign_before_an_accessory_is_no_plus_phone(self):
+        for title, model in (("samsung galaxy a54 + hülle", "galaxy a54"), ("galaxy s21 + 5g", "galaxy s21"),
+                             ("galaxy z flip 5 + case", "galaxy zflip5"), ("galaxy a54+hülle", "galaxy a54"),
+                             ("galaxy s21+ 5g", "galaxy s21 plus"), ("galaxy note 10+", "galaxy note10 plus")):
+            self.assertEqual(market.phone_model(market.norm(title)), model, title)
 
     def test_a_plus_phone_and_a_1024_gb_drive_are_read_right(self):
         for t, m in (("Samsung Galaxy S21+ 128GB", "galaxy s21 plus"), ("Samsung S22+", "galaxy s22 plus"),

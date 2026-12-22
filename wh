@@ -605,6 +605,9 @@ def details_many(c, ids, refresh=False):
         row = c.execute("select fetched, data from details where id=?", (i,)).fetchone()
         prev = json.loads(row["data"]) if row else {}
         if row and not refresh and hours_since(row["fetched"]) < DETAIL_MAX_AGE_H:
+            last = c.execute("select price from prices where id=? order by seen desc, rowid desc limit 1", (i,)).fetchone()
+            if prev.get("price") is not None and last and last["price"] is not None:
+                prev["price"] = last["price"]                   # a crawl after the fetch may have seen a new one
             out[i] = prev
         else:
             todo.append((i, prev))

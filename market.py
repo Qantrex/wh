@@ -616,7 +616,8 @@ def phone_model(t):
             gen = "se3" if re.search(r"se\s*(?:\(?\s*2022|3\.?\s*gen|3rd)", t) else (
                 "se2" if re.search(r"se\s*(?:\(?\s*2020|2\.?\s*gen|2nd)", t) else "se")
         return "iphone %s%s" % (gen, " " + var if var else "")
-    m = re.search(r"\b(?:galaxy\s*)?(s|a|m|note|z\s*fold|z\s*flip)\s*(\d{1,2})\s*((?:ultra|plus|fe|lite|edge)\b|\+|\b)", t)
+    m = re.search(r"\b(?:galaxy\s*)?(s|a|m|note|z\s*fold|z\s*flip)\s*(\d{1,2})"
+                  r"\s*((?:ultra|plus|fe|lite|edge)\b|(?<=\d)\+(?![a-z])|\b)", t)   # "s21+", but not "a54 + hülle"
     if m and (re.search(r"galaxy|samsung", t) or m.group(1) in ("s", "note")):
         if m.group(1) in ("a", "m") and not re.search(r"galaxy|samsung", t):
             return None
