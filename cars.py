@@ -4,9 +4,9 @@ without network or database, like market.py; `wh` fetches the pages.
 The market value: cars of the same make, model, fuel, engine power and door count (2-3 or 4-5), first registered within
 YEARS years and driven within KM km of this one, each asking price moved to this car's year and km, then their weighted
 median (the nearest cars count most). How much a year and 10,000 km are worth is measured on the ads of the search
-itself. Checked on 2026-12-26 by valuing 4,300 real ads from all the others: half of the ads were within 10 % (common cars from
-2013 on) to 24 % (coupés and cabrios from 2000-2005) of their value. The spread of the comparable prices says best how
-far off a value is, so the confidence rests on it."""
+itself. Checked on 2026-12-26 by valuing 4,300 real ads from the others: half were within 10 %
+(common cars from 2013 on) to 24 % (cheap old coupés and cabrios) of their value. The spread of the comparable prices
+says best how far off a value is, so the confidence rests on it."""
 import collections
 import math
 import re
@@ -77,9 +77,9 @@ def month(s):
 
 # ---- what the text says ----------------------------------------------------------------------------------------
 
-NOT = (r"(?:\b(?:kein\w*|nicht|ohne|nie|niemals|weder|null|(?<![\d.,])0|frei\s+von)\s+(?:\w+(?:-|\s+(?:und|oder|u\.)|,)?\s+){0,3}|"
+NOT = (r"(?:\b(?:kein\w*|nichts?|ohne|nie|niemals|weder|null|(?<![\d.,])0|frei\s+von)\s+(?:\w+(?:-|\s+(?:und|oder|u\.)|,)?\s+){0,3}|"
        r"\bno\s+)$")
-BROKEN = (r"motorschaden|motor\s*schaden|motor\s+(?:ist\s+)?(?:defekt|kaputt|hin)\b|getriebeschaden|getriebe\s+(?:ist\s+)?"
+BROKEN = (r"motor\s*schaden(?!\s+(?:\w+\s+)?(?:behoben|repariert))|motor\s+(?:ist\s+)?(?:defekt|kaputt|hin)\b|getriebeschaden|getriebe\s+(?:ist\s+)?"
           r"(?:defekt|kaputt)|turboschaden|kupplungsschaden|hagelschaden|totalschaden|nicht\s+fahrbereit|"
           r"nicht\s+fahrtauglich|(?:springt|startet)\s+(?:derzeit\s+|aktuell\s+|leider\s+)?nicht\b(?!\s+immer)|"
           r"(?:steuer)?kette\s+(?:ist\s+)?(?:übersprungen|gerissen)|(?:zahn)?riemen\s+(?:ist\s+)?gerissen|"
@@ -87,11 +87,16 @@ BROKEN = (r"motorschaden|motor\s*schaden|motor\s+(?:ist\s+)?(?:defekt|kaputt|hin
           r"bastler\w*|teileträger|teileverkauf|ersatzteilspender|ersatzteilträger|zum\s+ausschlachten|zylinderkopfdichtung\s+"
           r"(?:ist\s+)?(?:defekt|kaputt|undicht)")
 EXPORT = (r"nur\s+(?:für\s+|an\s+|im\s+|zum\s+|als\s+)?(?:den\s+)?(?:export|händler|gewerbe\w*|unternehmer)|"
-          r"(?:für|an|zum|in\s+den)\s+(?:den\s+)?(?:händler\s*(?:oder|/|und|u\.)\s*)?export\b|exportfahrzeug|"
+          r"(?<!auch )(?:für|an|zum|in\s+den)\s+(?:den\s+)?(?:händler\s*(?:oder|/|und|u\.)\s*)?export\b|exportfahrzeug|"
           r"\bexport\s*(?:oder|/|und)\s*(?:an\s+)?(?:händler|bastler)|händler\s*(?:/|oder|und)\s*export|"
           r"bevorzugt\s+(?:für\s+|an\s+|in\s+den\s+|zum\s+)?export|\bexport\W{0,2}(?:verkauf\w*|bevorzugt)")
 # defects that don't rule a car out but cost money: (technical, looks)
 FAULTS = (r"(?<!auftretende )(?<!auftretenden )\b(?:defekt\w*|kaputt\w*|undicht\w*|verstopft|bemängelt)\b|"
+          r"getriebe\s+(?:\w+\s+){0,2}(?:ruckelt|rutscht|hakt|springt)|problem\w*\s+mit\s+(?:dem|der)\s+(?:\w+\s+)?(?:getriebe|motor|"
+          r"kupplung|lenkung|elektrik|elektronik|steuerkette|turbo\w*)|getriebetausch|kupplung\s+(?:\w+\s+)?(?:rutscht|schleift)|"
+          r"(?<![\d€] )(?<!euro )(?:geht|gehen)\s+(?:\w+\s+)?nicht\b(?!\s+(?:unter|mehr\s+runter|um|auf))|"
+          r"(?:braucht|verbraucht)\s+(?:etwas\s+|viel\s+|zu\s+viel\s+)?öl\b|\w*(?:kette|motor|lager|turbo)\s+(?:\w+\s+)?(?:rasselt|klackert|klappert)|"
+          r"(?:abs|esp|airbag|motor|öl)\W?(?:lampe|leuchte|licht)\s+(?:\w+\s+){0,2}(?:leuchtet|brennt|an)\b|"
           r"notlauf(?!eigen|reifen)\w*|notprogramm|fehlercode\w*|"
           r"(?:motor)?kontroll?l?(?:euchte|ampe)\s+(?:\w+\s+){0,3}(?:leuchtet|brennt|geht|an)\b|"
           r"(?:leuchtet|brennt)\s+(?:\w+\s+){0,2}(?:motor)?(?:kontroll?l?(?:euchte|ampe)|lampe)|"
@@ -124,7 +129,8 @@ def clause(t, m, before=60, after=60):
     """The part of the sentence around a match: 'Zahnriemen neu' says nothing about 'Kupplung muss gemacht werden' in
     the next one."""
     left = re.split(r"[\n!;•*]|[.](?!\d)|,(?!\s*(?:wasserpumpe|kupplung|öl))", t[max(0, m.start() - before):m.start()])[-1]
-    right = re.split(r"[\n!;•*]|(?<!\bca)(?<!\bbzw)(?<!\binkl)[.](?=\s|$)", t[m.end():m.end() + after])[0]
+    right = re.sub(r"(?<=\d)[.]\s(?=\d{3})", ".", t[m.end():m.end() + after])   # '225. 800 km'
+    right = re.split(r"[\n!;•*]|(?<!\bca)(?<!\bbzw)(?<!\binkl)[.](?=\s|$)", right)[0]
     return left, right
 
 
@@ -135,7 +141,9 @@ def belt(t):
         said = set()
         for m in re.finditer(word, t):
             left, right = clause(t, m)
-            around = re.sub(r"\b(?:kein\w*|nicht)\s+(?:\w+\s+)?(?:notwendig|nötig|fällig|erforderlich)", "", left + m.group(0) + right)
+            around = re.sub(r"\b(?:kein\w*|nicht)\s+(?:\w+\s+)?(?:notwendig|nötig|fällig|erforderlich)|"
+                            r"\b(?:muss|müssen)\s+(?:\w+\s+)?nicht\s+(?:\w+\s+)?(?:gewechselt|getauscht|erneuert|gemacht)|"
+                            r"\bnächste\w*\b.*", "", left + m.group(0) + right)
             if re.search(DUE, around):
                 said.add("due")
             elif re.search(DONE, around):
@@ -181,16 +189,21 @@ def text_facts(title, descr):
     said = lambda rx: (lambda m: re.sub(r"\s+", " ", m.group(0)) if m else None)(found(rx, t))  # noqa: E731
     f = dict(broken=said(BROKEN) or said(WRECK), export=said(EXPORT) or ("export" if found(TITLE_EXPORT, low) else None))
     crash = said(CRASHED)
-    f["accident"] = crash or ("free" if re.search(FREE, t) else None)
+    unsure = re.search(r"nicht\s+unfallfrei|unfallfrei\s*:?\s*nein|unfallfrei\w*\s+(?:\w+\s+){0,2}(?:nicht|unbekannt)|"
+                       r"(?:keine?\s+(?:garantie|gewähr)|nicht)\s+(?:\w+\s+){0,3}unfallfrei", t)
+    no = re.search(r"unfallfrei\s*:?\s*nein", t)
+    f["accident"] = crash or (no.group(0) if no else None if unsure else "free" if re.search(FREE, t) else None)
     f["faults"], f["looks"] = (quotes(rx, t) for rx in FAULTS)
     f["belt"] = belt(t)
     book = r"service-?\s?(?:heft|buch)|scheckheft|servicegepflegt|service\s+gepflegt|servicehistorie|servicenachweis"
-    missing = r"(?:kein\w*|ohne)\s+(?:\w+\s+){0,2}(?:service-?\s?(?:heft|buch)|scheckheft)|serviceheft\s+(?:\w+\s+){0,3}(?:nicht|fehlt)"
+    missing = r"(?:kein\w*|ohne)\s+(?:\w+\s+){0,2}(?:service-?\s?(?:heft|buch)|scheckheft)|(?:service-?\s?(?:heft|buch)|scheckheft)\s+(?:\w+\s+){0,3}(?:nicht|fehlt)"
     f["book"] = False if re.search(missing, t) else True if re.search(book, t) else None
     f["owners"] = owners(t)
     m = re.search(r"(?:pickerl|§\s?57\s?a?|begutachtung)[^\n]{0,40}?\b(?:bis|gültig|-)\s*(?:(?!ab\b|seit\b)[a-zäöü]+\s+)?(?:0?[1-9]|1[0-2])"
                   r"\s*[./]\s*(?:20)?(?:2[5-9]|3\d)\b", t)
     f["pickerl_until"] = month(re.search(r"\d{1,2}\s*[./]\s*\d{2,4}$", m.group(0)).group(0)) if m else None
+    f["new_pickerl"] = bool(re.search(r"(?:pickerl|§\s?57\s?a?)\s+(?:ist\s+|wurde\s+)?(?:ganz\s+)?(?:neu|frisch)\b(?!\s+(?:möglich|machen|kein|auf|gegen|kann|muss))|"
+                                      r"(?:neues|frisches)\s+pickerl\s+(?:\w+\s+)?(?:gemacht|vorhanden|bekommen|erhalten|drauf|dabei)", t))
     f["no_pickerl"] = bool(re.search(r"(?:kein|ohne)\s+(?:gültiges\s+|neues\s+|aktuelles\s+)?pickerl(?!\s*(?:probleme?|mängel))|"
                                      r"pickerl\s+(?:ist\s+)?(?:\w+\s+){0,3}(?:abgelaufen|fehlt)", t))
     return f
@@ -215,7 +228,14 @@ def merge(c, title, descr):
     out["pickerl_until"] = c.get("pickerl_until") or f["pickerl_until"]
     if f["no_pickerl"] and not out["pickerl_until"]:
         out["pickerl"] = False
+    elif out["pickerl_until"] or f["new_pickerl"]:
+        out["pickerl"] = True                              # sellers forget to tick the box
     return out
+
+
+def with_pickerl(c, title, text):
+    """The car of a search row; an unticked Pickerl box is overruled when the title or the text says there is one."""
+    return dict(c, pickerl=c["pickerl"] or merge(c, title, text)["pickerl"])
 
 
 # ---- market value ----------------------------------------------------------------------------------------------
@@ -303,6 +323,9 @@ def value(a, idx, slope):
         conf = "high" if n >= 10 and spread <= 0.3 else "medium" if n >= 5 and spread <= 0.5 else "low"
         if level != "same engine" and conf == "high":
             conf = "medium"
+        years = [c["year"] - x["car"]["year"] for _, _, x in comps]
+        if min(years) > 0 or max(years) < 0:               # only older or only newer cars: the value is an extrapolation
+            conf = "low"
         comps.sort(key=lambda x: -x[1])
         return dict(value=round(val, -1), p25=round(q[0], -1), p75=round(q[2], -1), n=n, conf=conf, level=level,
                     comps=[dict(x, adj=round(p, -1)) for p, _, x in comps])
@@ -324,7 +347,7 @@ def warnings(c, today):
     out = []
     left = months_left(c.get("pickerl_until"), today)
     if not c.get("pickerl"):
-        out.append(("no Pickerl", 0.15))
+        out.append(("Pickerl not ticked", 0.15))
     elif left is not None and left < 0:
         out.append(("Pickerl ran out %s" % c["pickerl_until"], 0.10))
     elif left is not None and left <= 3:
@@ -352,10 +375,10 @@ def rate(a, est, today):
 
 
 def rank(a):
-    """Sort key: valued cars by score, then the ones far below value (read these first: often damage or a wrong year),
+    """Sort key: valued cars by score (low confidence after the others), then the ones far below value (read these first: often damage or a wrong year),
     then cars without a value, cheapest first."""
     odd = (a["discount"] or 0) >= market.TOO_GOOD
-    return a["score"] is None, odd, -(a["score"] or 0), a["price"]
+    return a["score"] is None, odd, bool(a["est"]) and a["est"]["conf"] == "low", -(a["score"] or 0), a["price"]
 
 
 def tax(c):

@@ -1306,14 +1306,14 @@ class CarFactsTests(unittest.TestCase):
                   "vermutlich Schaden an der Steuerkette", "für Bastler", "2.0 TDI Motorschaden", "Teileverkauf", "Getriebe defekt, sonst ok", "Unfallwagen, Airbags offen"):
             self.assertTrue(self.facts(s)["broken"], s)
         for s in ("kein Motorschaden", "Kein Bastlerauto!", "Springt sofort an", "Motor und Getriebe top",
-                  "kein Unfallwagen", "nicht für Bastler"):
+                  "kein Unfallwagen", "nicht für Bastler", "Nichts für Bastler", "Motorschaden behoben, Austauschmotor eingebaut"):
             self.assertIsNone(self.facts(s)["broken"], s)
 
     def test_export_only(self):
         for s in ("Verkauf nur an Händler oder Export", "bevorzugt Export", "Export bevorzugt!!!", "Wird als Export-Verkauft",
                   "Preis gültig nur für Händler"):
             self.assertTrue(self.facts(s)["export"], s)
-        for s in ("Auto ist nicht für Export", "kein Export", "Exportmodell aus Japan, Händleranfragen zwecklos"):
+        for s in ("Auto ist nicht für Export", "kein Export", "Exportmodell aus Japan, Händleranfragen zwecklos", "Auch für Export geeignet"):
             self.assertIsNone(self.facts(s)["export"], s)
         self.assertTrue(self.facts("", "Audi A5 2.0 TDI EXPORT!!")["export"])
         self.assertIsNone(self.facts("", "Audi A4 2.0 TDI kein Export")["export"])
@@ -1323,13 +1323,18 @@ class CarFactsTests(unittest.TestCase):
         self.assertEqual("free", self.facts("Während meiner Besitzzeit hatte das Fahrzeug keinen Unfall.")["accident"])
         self.assertIn("auffahrunfall", self.facts("Stoßstange neu aufgrund eines Auffahrunfalls")["accident"])
         self.assertIn("unfall", self.facts("nicht unfallfrei, hinten repariert")["accident"])
-        self.assertIsNone(self.facts("Top gepflegt")["accident"])
+        self.assertEqual("unfallfrei: nein", self.facts("Unfallfrei: nein")["accident"])
+        for s in ("Top gepflegt", "Unfallfreiheit kann nicht garantiert werden", "keine Garantie auf Unfallfreiheit"):
+            self.assertIsNone(self.facts(s)["accident"], s)
 
     def test_belt_and_chain(self):
         for s, want in (("Zahnriemen und Wasserpumpe neu", "belt done"), ("Steuerkette vor ca. 5.000 km erneuert", "chain done"),
                         ("Fürs neue Pickerl müsste Zahnriemen/Wasserpumpe getauscht werden", "belt due"),
                         ("Zahnriemen wurde noch nicht gewechselt", "belt due"), ("Die Kette wurde vor kurzem erneuert", "chain done"),
                         ("Steuerkette laut Mechaniker ohne Geräusche (kein Tausch notwendig)", None),
+                        ("Zahnriemen muss nicht gewechselt werden, da Steuerkette", None),
+                        ("Zahnriemen gemacht, nächster Wechsel fällig bei 360.000", "belt done"),
+                        ("Zahnriemen bei 225. 800km erneuert", "belt done"),
                         ("Hat Zahnriemen. Kupplung neu gemacht", None), ("Reifen neu", None)):
             self.assertEqual(want, self.facts(s)["belt"], s)
 
@@ -1337,6 +1342,7 @@ class CarFactsTests(unittest.TestCase):
         self.assertIs(True, self.facts("lückenloses Serviceheft")["book"])
         self.assertIs(True, self.facts("wurde scheckheftgepflegt")["book"])
         self.assertIs(False, self.facts("Ein Serviceheft ist leider nicht vorhanden")["book"])
+        self.assertIs(False, self.facts("Scheckheft leider nicht vorhanden")["book"])
         self.assertIs(False, self.facts("es gibt kein separates Serviceheft")["book"])
         self.assertIsNone(self.facts("Service neu")["book"])
         for s, n in (("aus Erstbesitz", 1), ("stammt aus erster Hand", 1), ("es gibt keine Vorbesitzer", 1), ("1 Vorbesitzer", 2),
@@ -1347,10 +1353,13 @@ class CarFactsTests(unittest.TestCase):
     def test_faults_are_quoted_and_boilerplate_is_not(self):
         self.assertEqual(["klimaanlage funktioniert nicht"], self.facts("Fährt gut. Klimaanlage funktioniert nicht. VB")["faults"])
         for s in ("Flexrohr gehört getauscht", "geht bei Volllast ins Notprogramm", "leichter Ölverlust",
-                  "seit kurzem leuchtet die Motorkontrollleuchte", "Dieselfilter ist verstopft"):
+                  "seit kurzem leuchtet die Motorkontrollleuchte", "Dieselfilter ist verstopft",
+                  "Es gibt ein Problem mit dem Getriebe", "Getriebe ruckelt im 2. Gang", "Kupplung rutscht", "Klima geht nicht",
+                  "verbraucht viel Öl", "ABS Lampe leuchtet", "Steuerkette rasselt"):
             self.assertTrue(self.facts(s)["faults"], s)
         for s in ("keine Defekte", "Run-Flat (mit Notlaufeigenschaften)", "Keine Haftung für nach der Übergabe auftretende Defekte",
-                  "das Auto gehört meiner Frau", "Kein Ölverlust"):
+                  "das Auto gehört meiner Frau", "Unter 4000 geht nicht", "Verbraucht kein Öl",
+                  "Getriebe schaltet weich, kein Problem mit dem Motor", "Kein Ölverlust"):
             self.assertEqual([], self.facts(s)["faults"], s)
         self.assertTrue(self.facts("Rost an den Radläufen")["looks"])
         for s in ("Kein Rost", "rostfrei", "Rostschutz gemacht"):
@@ -1363,6 +1372,15 @@ class CarFactsTests(unittest.TestCase):
         c = wh.cars.car({x["name"]: x["values"][0] for x in car_attrs(5000, 2010, 150000)})
         self.assertFalse(wh.cars.merge(c, "Audi", "Pickerl ist abgelaufen")["pickerl"])
         self.assertTrue(wh.cars.merge(c, "Audi", "Neues Pickerl kein Problem")["pickerl"])
+
+    def test_text_can_say_there_is_a_pickerl(self):
+        c = wh.cars.car({x["name"]: x["values"][0] for x in car_attrs(5000, 2010, 150000, pickerl=None)})
+        self.assertFalse(c["pickerl"])
+        for s, want in (("Neues Pickerl frisch gemacht", True), ("Pickerl bis 11/2027", True), ("Pickerl neu!", True),
+                        ("Pickerl neu möglich", False), ("Neues Pickerl kein Problem", False), ("kein Pickerl", False),
+                        ("Schönes Auto", False)):
+            self.assertIs(want, wh.cars.merge(c, "Audi", s)["pickerl"], s)
+            self.assertIs(want, wh.cars.with_pickerl(c, "Audi", s)["pickerl"], s)
 
     def test_field_beats_text(self):
         c = wh.cars.car({x["name"]: x["values"][0] for x in car_attrs(
@@ -1422,6 +1440,17 @@ class CarValueTests(unittest.TestCase):
         a = car_ad(1, 5000, 2010, 150000)
         est = self.value(a, [car_ad(i, 3500 + 500 * i, 2010, 150000 + i) for i in range(2, 20)])
         self.assertEqual("low", est["conf"])
+
+    def test_only_newer_or_older_cars_are_low_confidence(self):
+        a = car_ad(1, 5000, 2010, 150000)
+        for years, want in (((2008, 2007), "low"), ((2011, 2012), "low"), ((2009, 2011), "high"), ((2010, 2008), "high")):
+            ads = [car_ad(i, 6000, years[i % 2], 150000 + i) for i in range(2, 20)]
+            self.assertEqual(want, self.value(a, ads)["conf"], years)
+
+    def test_low_confidence_ranks_after_the_others(self):
+        today, a = wh.date(2026, 12, 1), car_ad(1, 5000, 2010, 150000)
+        sure, unsure = (wh.cars.rate(dict(a), dict(value=v, conf=k), today) for v, k in ((5500, "medium"), (9000, "low")))
+        self.assertEqual([sure, unsure], sorted([unsure, sure], key=wh.cars.rank))
 
     def test_slopes_are_measured_and_never_absurd(self):
         import math
@@ -1494,7 +1523,7 @@ class CarsCommandTests(TmpDbCase):
         self.cheap(6, 5700, page=dict(status="sold"))
         d = json.loads(self.run_cars("--type", "coupe", "--max", "6500", "--json")[0])
         self.assertEqual([1, 3], [r["id"] for r in d["cars"]])
-        self.assertEqual({"no Pickerl": 1, "damaged, for parts or export": 2, "sold or offline": 1}, d["hidden"])
+        self.assertEqual({"Pickerl not ticked": 1, "damaged, for parts or export": 2, "sold or offline": 1}, d["hidden"])
         best = d["cars"][0]
         self.assertAlmostEqual(7300, best["value"], delta=250)
         self.assertEqual("high", best["conf"])
@@ -1546,12 +1575,30 @@ class CarsCommandTests(TmpDbCase):
         out, err = self.run_cars("--type", "coupe", "--max", "6500", "--hours", "3", router=mock.Mock(side_effect=OSError("down")))
         self.assertIn("€5000", out)
         self.assertIn("no driving times", err)
+        self.assertIn(", 0 within 3:00 h of 1010 (and 1 with an unknown drive, kept)", out)
+
+    def test_unknown_origin_fails_before_any_request(self):
+        for origin in ("Wien", "9999"):
+            with self.assertRaises((SystemExit, wh.WhError)):
+                self.run_cars("--type", "coupe", "--hours", "3", "--from", origin)
+        self.assertEqual([], self.urls)
+
+    def test_several_links_skip_what_is_no_car(self):
+        self.pages[12345678] = car_page(12345678, 5000, 2010, 150000)
+        self.pages[12345679] = make_detail_html(12345679, "RAM 16 GB", 30)
+        out, err = self.run_cars("12345678", "12345679")
+        self.assertIn("€5000", out)
+        self.assertIn("ad 12345679 is not a car ad", err)
+
+    def test_type_can_be_given_twice(self):
+        self.run_cars("--type", "coupe", "--type", "cabrio", "--max", "6500")
+        self.assertTrue(any("CAR_TYPE=9" in u for u in self.urls) and any("CAR_TYPE=2" in u for u in self.urls))
 
     def test_one_ad_by_link(self):
         self.pages[12345678] = car_page(12345678, 5000, 2010, 150000, "Erstbesitz, Klimaanlage funktioniert nicht")
         out, _ = self.run_cars("https://www.willhaben.at/iad/gebrauchtwagen/d/auto/audi-a5-12345678/")
         self.assertIn("Market value", out)
-        self.assertIn("owners 1", out)
+        self.assertIn("owners 1; accident ?; service book ?", out)
         self.assertIn("klimaanlage funktioniert nicht", out)
         self.assertIn("keyword=Audi+A5", self.urls[1])
         self.assertIn("CAR_TYPE=9", self.urls[1])
@@ -1578,7 +1625,7 @@ class CarsCommandTests(TmpDbCase):
         self.assertEqual(6, d["cars"][0]["car"]["month"])
 
     def test_bad_input(self):
-        for argv in (["--type", "ufo"], ["--fuel", "wasser"]):
+        for argv in (["--type", "coupe", "--limit", "-3"], ["--type", "ufo"], ["--fuel", "wasser"]):
             with self.assertRaises(SystemExit):
                 self.run_cars(*argv)
         for argv in ([], ["audi", "12345678"]):
