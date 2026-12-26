@@ -1306,14 +1306,17 @@ class CarFactsTests(unittest.TestCase):
                   "vermutlich Schaden an der Steuerkette", "für Bastler", "2.0 TDI Motorschaden", "Teileverkauf", "Getriebe defekt, sonst ok", "Unfallwagen, Airbags offen"):
             self.assertTrue(self.facts(s)["broken"], s)
         for s in ("kein Motorschaden", "Kein Bastlerauto!", "Springt sofort an", "Motor und Getriebe top",
-                  "kein Unfallwagen", "nicht für Bastler", "Nichts für Bastler", "Motorschaden behoben, Austauschmotor eingebaut"):
+                  "kein Unfallwagen", "nicht für Bastler", "Nichts für Bastler", "Motorschaden behoben, Austauschmotor eingebaut",
+                  "Motorschaden wurde von der Werkstatt behoben", "Turboschaden behoben", "Getriebeschaden repariert",
+                  "Standheizung startet nicht", "Motor hin und wieder gewaschen"):
             self.assertIsNone(self.facts(s)["broken"], s)
 
     def test_export_only(self):
         for s in ("Verkauf nur an Händler oder Export", "bevorzugt Export", "Export bevorzugt!!!", "Wird als Export-Verkauft",
                   "Preis gültig nur für Händler"):
             self.assertTrue(self.facts(s)["export"], s)
-        for s in ("Auto ist nicht für Export", "kein Export", "Exportmodell aus Japan, Händleranfragen zwecklos", "Auch für Export geeignet"):
+        for s in ("Auto ist nicht für Export", "kein Export", "Exportmodell aus Japan, Händleranfragen zwecklos", "Auch für Export geeignet",
+                  "Händler und Export unerwünscht", "Händler/Export Anrufe zwecklos"):
             self.assertIsNone(self.facts(s)["export"], s)
         self.assertTrue(self.facts("", "Audi A5 2.0 TDI EXPORT!!")["export"])
         self.assertIsNone(self.facts("", "Audi A4 2.0 TDI kein Export")["export"])
@@ -1324,7 +1327,8 @@ class CarFactsTests(unittest.TestCase):
         self.assertIn("auffahrunfall", self.facts("Stoßstange neu aufgrund eines Auffahrunfalls")["accident"])
         self.assertIn("unfall", self.facts("nicht unfallfrei, hinten repariert")["accident"])
         self.assertEqual("unfallfrei: nein", self.facts("Unfallfrei: nein")["accident"])
-        for s in ("Top gepflegt", "Unfallfreiheit kann nicht garantiert werden", "keine Garantie auf Unfallfreiheit"):
+        self.assertEqual("free", self.facts("Unfallfrei Nichtraucher")["accident"])
+        for s in ("Notruf bei Unfall", "Top gepflegt", "Unfallfreiheit kann nicht garantiert werden", "keine Garantie auf Unfallfreiheit"):
             self.assertIsNone(self.facts(s)["accident"], s)
 
     def test_belt_and_chain(self):
@@ -1332,6 +1336,7 @@ class CarFactsTests(unittest.TestCase):
                         ("Fürs neue Pickerl müsste Zahnriemen/Wasserpumpe getauscht werden", "belt due"),
                         ("Zahnriemen wurde noch nicht gewechselt", "belt due"), ("Die Kette wurde vor kurzem erneuert", "chain done"),
                         ("Steuerkette laut Mechaniker ohne Geräusche (kein Tausch notwendig)", None),
+                        ("Steuerkette ohne auffällige Längung", None),
                         ("Zahnriemen muss nicht gewechselt werden, da Steuerkette", None),
                         ("Zahnriemen gemacht, nächster Wechsel fällig bei 360.000", "belt done"),
                         ("Zahnriemen bei 225. 800km erneuert", "belt done"),
@@ -1358,7 +1363,9 @@ class CarFactsTests(unittest.TestCase):
                   "verbraucht viel Öl", "ABS Lampe leuchtet", "Steuerkette rasselt"):
             self.assertTrue(self.facts(s)["faults"], s)
         for s in ("keine Defekte", "Run-Flat (mit Notlaufeigenschaften)", "Keine Haftung für nach der Übergabe auftretende Defekte",
-                  "das Auto gehört meiner Frau", "Unter 4000 geht nicht", "Verbraucht kein Öl",
+                  "Steuerkette rasselt nicht", "Getriebe ruckelt nicht",
+                  "Kupplung rutscht nicht", "Motorkontrollleuchte leuchtet nicht", "Besser geht es nicht", "Tausch geht nicht",
+                  "Preis geht nicht runter", "das Auto gehört meiner Frau", "Unter 4000 geht nicht", "Verbraucht kein Öl",
                   "Getriebe schaltet weich, kein Problem mit dem Motor", "Kein Ölverlust"):
             self.assertEqual([], self.facts(s)["faults"], s)
         self.assertTrue(self.facts("Rost an den Radläufen")["looks"])
@@ -1376,11 +1383,28 @@ class CarFactsTests(unittest.TestCase):
     def test_text_can_say_there_is_a_pickerl(self):
         c = wh.cars.car({x["name"]: x["values"][0] for x in car_attrs(5000, 2010, 150000, pickerl=None)})
         self.assertFalse(c["pickerl"])
+        today = wh.date(2026, 12, 26)
         for s, want in (("Neues Pickerl frisch gemacht", True), ("Pickerl bis 11/2027", True), ("Pickerl neu!", True),
+                        ("Pickerl bis 11/2025", False), ("Pickerl war gültig bis 08/2025, abgelaufen", False),
+                        ("Kein Pickerl, Zahnriemen neu bis 10/2027", False), ("Pickerl neu nicht möglich", False),
+                        ("Pickerl neu fällig", False), ("Pickerl neu um 300 Euro Aufpreis", False),
                         ("Pickerl neu möglich", False), ("Neues Pickerl kein Problem", False), ("kein Pickerl", False),
                         ("Schönes Auto", False)):
-            self.assertIs(want, wh.cars.merge(c, "Audi", s)["pickerl"], s)
-            self.assertIs(want, wh.cars.with_pickerl(c, "Audi", s)["pickerl"], s)
+            self.assertIs(want, wh.cars.merge(c, "Audi", s, today)["pickerl"], s)
+        for s, want in (("Skoda Octavia 1,9 TDI mit Pickerl", True), ("Opel Corsa 1,2 Pickerl 03/2097", True),
+                        ("Audi A3 neues Pickerl inkl. Winterreifen", True), ("Golf Pickerl 01/97+4", True), ("Golf ohne Pickerl", False),
+                        ("Golf Pickerl 03/2020", False), ("Golf neues Pickerl möglich", False), ("Golf", False)):
+            self.assertIs(want, wh.cars.with_pickerl(c, s, "")["pickerl"], s)
+
+    def test_a_ticked_box_the_text_contradicts(self):
+        c = wh.cars.car({x["name"]: x["values"][0] for x in car_attrs(5000, 2010, 150000)})
+        k = wh.cars.merge(c, "Audi", "Pickerl ist abgelaufen")
+        self.assertEqual("ad says no Pickerl", wh.cars.warnings(k, wh.date(2026, 12, 1))[0][0])
+
+    def test_long_words_are_read_quickly(self):
+        t = time.perf_counter()
+        self.facts("a" * 50000)
+        self.assertLess(time.perf_counter() - t, 5)
 
     def test_field_beats_text(self):
         c = wh.cars.car({x["name"]: x["values"][0] for x in car_attrs(
@@ -1615,6 +1639,27 @@ class CarsCommandTests(TmpDbCase):
         with mock.patch.object(self, "fetch", fetch):
             d = json.loads(self.run_cars("--type", "coupe", "--max", "6500", "--json")[0])
         self.assertEqual(("same engine, any body type", "medium"), (d["cars"][0]["level"], d["cars"][0]["conf"]))
+
+    def test_a_value_from_few_cars_uses_any_body_type(self):
+        self.cheap(1, 5000)
+        few, everything = self.pool[-1:] + self.pool[:3], self.pool
+
+        def fetch(url, binary=False):
+            self.pool = few if "CAR_TYPE" in url else everything
+            return CarsCommandTests.fetch(self, url)
+        with mock.patch.object(self, "fetch", fetch):
+            d = json.loads(self.run_cars("--type", "coupe", "--max", "6500", "--json")[0])
+        self.assertEqual((12, "same engine, any body type"), (d["cars"][0]["n"], d["cars"][0]["level"]))
+
+    def test_search_without_type_asks_once(self):
+        for i, m in enumerate(("A3", "A4", "A6", "Sonstige")):
+            self.cheap(i + 1, 5000, model=m)
+        self.pool.append(car_summary(9, 5000, None, 150000))       # no year
+        self.run_cars("audi", "--max", "6500")
+        self.assertEqual(1, sum("adId" not in u for u in self.urls))
+        self.urls = []
+        self.run_cars("audi", "--type", "coupe", "--max", "6500")
+        self.assertEqual(4, sum("adId" not in u for u in self.urls))   # once more for A3, A4 and A6 each
 
     def test_an_ad_cached_before_cars_were_known_is_read_again(self):
         c = wh.db()

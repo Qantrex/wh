@@ -2835,8 +2835,10 @@ class CarValues:
         from fewer than WIDEN cars."""
         todo = collections.defaultdict(list)
         for r in rows:
-            est = cars.group(r["car"]) and r["car"].get("body") and self.value(r)
-            if est is None or est and est["n"] < self.WIDEN and (r["price"] or 0) < 0.85 * est["value"]:
+            if not (cars.group(r["car"]) and r["car"].get("body")):
+                continue                                   # nothing to compare, or the search already had any body type
+            est = self.value(r)
+            if not est or est["n"] < self.WIDEN and (r["price"] or 0) < 0.85 * est["value"]:
                 todo[car_words(r["car"])].append(r["car"]["year"])
         if todo:
             log("  too few cars of this body type for %s: reading any body type" % (
