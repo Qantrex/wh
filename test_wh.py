@@ -1264,6 +1264,337 @@ class NoteProfileTests(TmpDbCase):
         self.assertIn("Laptop", warned[0])
 
 
+def car_attrs(price, year, km, kw=110, make="Audi", model="A5", fuel="Benzin", pickerl="1", doors="3", **more):
+    at = {"PRICE": price, "CAR_MODEL/MAKE": make, "CAR_MODEL/MODEL": model, "YEAR_MODEL": year, "MILEAGE": km,
+          "ENGINE/EFFECT": kw, "ENGINE/FUEL_RESOLVED": fuel, "TRANSMISSION_RESOLVED": "Schaltgetriebe",
+          "NO_OF_DOORS": doors, "CONDITION_REPORT": pickerl}
+    at.update(more)
+    return [{"name": k, "values": [str(v)]} for k, v in at.items() if v is not None]
+
+
+def car_summary(i, price, year, km, title="Audi A5 Coupé", postcode="1010", private="1", **kw):
+    a = make_summary(i, title, price, private=private, seo="gebrauchtwagen/d/auto/ad-%d/" % i, cats="")
+    a["attributes"]["attribute"] = [x for x in a["attributes"]["attribute"] if x["name"] not in ("PRICE", "POSTCODE")]
+    a["attributes"]["attribute"] += car_attrs(price, year, km, **kw) + [{"name": "POSTCODE", "values": [postcode]},
+                                                                        {"name": "COUNTRY", "values": ["Österreich"]}]
+    return a
+
+
+def car_page(i, price, year, km, descr="", title="Audi A5 Coupé Sportwagen / Coupé", status="active", **kw):
+    """The full ad page names some fields differently from the search row (fuel and gearbox as text, Pickerl as Ja)."""
+    more = {"ENGINE/FUEL": kw.pop("fuel", "Benzin"), "TRANSMISSION": "Schaltgetriebe", "CAR_TYPE": "Sportwagen / Coupé",
+            "YEAR_MODEL_MONTH": "6"}
+    more.update(kw)
+    d = json.loads(make_detail_html(i, title, price, descr, status).split('json">')[1].split("</script>")[0])
+    at = d["props"]["pageProps"]["advertDetails"]["attributes"]["attribute"]
+    at += [x for x in car_attrs(None, year, km, pickerl=more.pop("pickerl", "Ja"), **more)
+           if x["name"] not in ("ENGINE/FUEL_RESOLVED", "TRANSMISSION_RESOLVED")]
+    return next_page(d["props"]["pageProps"])
+
+
+def car_ad(i, price, year, km, title="Audi A5", **kw):
+    at = {x["name"]: x["values"][0] for x in car_attrs(price, year, km, **kw)}
+    return dict(id=i, title=title, price=price, car=wh.cars.car(at), junk=wh.cars.junk(title))
+
+
+class CarFactsTests(unittest.TestCase):
+    def facts(self, descr, title="Audi A5"):
+        return wh.cars.text_facts(title, descr)
+
+    def test_broken_cars_and_their_negations(self):
+        for s in ("Leider Motorschaden!", "Auto startet nicht mehr", "Springt nicht an", "Kette übersprungen",
+                  "vermutlich Schaden an der Steuerkette", "für Bastler", "2.0 TDI Motorschaden", "Teileverkauf", "Getriebe defekt, sonst ok", "Unfallwagen, Airbags offen"):
+            self.assertTrue(self.facts(s)["broken"], s)
+        for s in ("kein Motorschaden", "Kein Bastlerauto!", "Springt sofort an", "Motor und Getriebe top",
+                  "kein Unfallwagen", "nicht für Bastler"):
+            self.assertIsNone(self.facts(s)["broken"], s)
+
+    def test_export_only(self):
+        for s in ("Verkauf nur an Händler oder Export", "bevorzugt Export", "Export bevorzugt!!!", "Wird als Export-Verkauft",
+                  "Preis gültig nur für Händler"):
+            self.assertTrue(self.facts(s)["export"], s)
+        for s in ("Auto ist nicht für Export", "kein Export", "Exportmodell aus Japan, Händleranfragen zwecklos"):
+            self.assertIsNone(self.facts(s)["export"], s)
+        self.assertTrue(self.facts("", "Audi A5 2.0 TDI EXPORT!!")["export"])
+        self.assertIsNone(self.facts("", "Audi A4 2.0 TDI kein Export")["export"])
+
+    def test_accident(self):
+        self.assertEqual("free", self.facts("Das Auto ist unfallfrei.")["accident"])
+        self.assertEqual("free", self.facts("Während meiner Besitzzeit hatte das Fahrzeug keinen Unfall.")["accident"])
+        self.assertIn("auffahrunfall", self.facts("Stoßstange neu aufgrund eines Auffahrunfalls")["accident"])
+        self.assertIn("unfall", self.facts("nicht unfallfrei, hinten repariert")["accident"])
+        self.assertIsNone(self.facts("Top gepflegt")["accident"])
+
+    def test_belt_and_chain(self):
+        for s, want in (("Zahnriemen und Wasserpumpe neu", "belt done"), ("Steuerkette vor ca. 5.000 km erneuert", "chain done"),
+                        ("Fürs neue Pickerl müsste Zahnriemen/Wasserpumpe getauscht werden", "belt due"),
+                        ("Zahnriemen wurde noch nicht gewechselt", "belt due"), ("Die Kette wurde vor kurzem erneuert", "chain done"),
+                        ("Steuerkette laut Mechaniker ohne Geräusche (kein Tausch notwendig)", None),
+                        ("Hat Zahnriemen. Kupplung neu gemacht", None), ("Reifen neu", None)):
+            self.assertEqual(want, self.facts(s)["belt"], s)
+
+    def test_service_book_and_owners(self):
+        self.assertIs(True, self.facts("lückenloses Serviceheft")["book"])
+        self.assertIs(True, self.facts("wurde scheckheftgepflegt")["book"])
+        self.assertIs(False, self.facts("Ein Serviceheft ist leider nicht vorhanden")["book"])
+        self.assertIs(False, self.facts("es gibt kein separates Serviceheft")["book"])
+        self.assertIsNone(self.facts("Service neu")["book"])
+        for s, n in (("aus Erstbesitz", 1), ("stammt aus erster Hand", 1), ("es gibt keine Vorbesitzer", 1), ("1 Vorbesitzer", 2),
+                     ("Zweitbesitz", 2), ("3. Hand", 3), ("seit 4 Jahren in meinem Besitz", None), ("alles aus einer Hand", None),
+                     ("sucht neuen Besitzer", None)):
+            self.assertEqual(n, self.facts(s)["owners"], s)
+
+    def test_faults_are_quoted_and_boilerplate_is_not(self):
+        self.assertEqual(["klimaanlage funktioniert nicht"], self.facts("Fährt gut. Klimaanlage funktioniert nicht. VB")["faults"])
+        for s in ("Flexrohr gehört getauscht", "geht bei Volllast ins Notprogramm", "leichter Ölverlust",
+                  "seit kurzem leuchtet die Motorkontrollleuchte", "Dieselfilter ist verstopft"):
+            self.assertTrue(self.facts(s)["faults"], s)
+        for s in ("keine Defekte", "Run-Flat (mit Notlaufeigenschaften)", "Keine Haftung für nach der Übergabe auftretende Defekte",
+                  "das Auto gehört meiner Frau", "Kein Ölverlust"):
+            self.assertEqual([], self.facts(s)["faults"], s)
+        self.assertTrue(self.facts("Rost an den Radläufen")["looks"])
+        for s in ("Kein Rost", "rostfrei", "Rostschutz gemacht"):
+            self.assertEqual([], self.facts(s)["looks"], s)
+
+    def test_pickerl_date_from_text(self):
+        for s, want in (("Pickerl gültig bis 05/2027", "2027-05"), ("Pickerl (§57a): Gültig bis 7/27", "2027-07"),
+                        ("Pickerl bis 6.2027+4", "2027-06"), ("Pickerl gültig ab 10/2026", None), ("Pickerl neu 07/2026", None)):
+            self.assertEqual(want, self.facts(s)["pickerl_until"], s)
+        c = wh.cars.car({x["name"]: x["values"][0] for x in car_attrs(5000, 2010, 150000)})
+        self.assertFalse(wh.cars.merge(c, "Audi", "Pickerl ist abgelaufen")["pickerl"])
+        self.assertTrue(wh.cars.merge(c, "Audi", "Neues Pickerl kein Problem")["pickerl"])
+
+    def test_field_beats_text(self):
+        c = wh.cars.car({x["name"]: x["values"][0] for x in car_attrs(
+            5000, 2010, 150000, NO_OF_OWNERS="3", CONDITION_REPORT_VALID_UNTIL="2.2027")})
+        k = wh.cars.merge(c, "Audi", "Erstbesitz laut Papieren, Pickerl bis 05/2027")
+        self.assertEqual((3, "2027-02"), (k["owners"], k["pickerl_until"]))
+
+    def test_not_a_car(self):
+        self.assertIsNone(wh.cars.car({"PRICE": "50"}))
+
+    def test_engine_tax(self):
+        t = lambda **k: wh.cars.tax(dict(dict(kw=147, year=2007, month=6, fuel="Diesel"), **k))  # noqa: E731
+        self.assertEqual(982, t())
+        self.assertEqual(74, t(kw=30))                           # at least 10 kW count
+        self.assertIsNone(t(fuel="Elektro"))
+        self.assertIsNone(t(year=2021))
+        self.assertIsNone(t(year=2020, month=10))
+        self.assertEqual(982, t(year=2020, month=9))
+
+
+class CarValueTests(unittest.TestCase):
+    def value(self, a, ads):
+        return wh.cars.value(a, wh.cars.index(ads + [a]), {b: wh.cars.SLOPE for b in wh.cars.BANDS})
+
+    def test_prices_are_moved_to_the_cars_year_and_km(self):
+        a = car_ad(1, 5000, 2010, 150000)
+        same = [car_ad(i, 6000 + i, 2010, 150000 + 100 * i) for i in range(2, 6)]
+        self.assertAlmostEqual(6000, self.value(a, same)["value"], delta=20)
+        newer = [car_ad(i, 6000, 2012, 100000 + 100 * i) for i in range(2, 6)]
+        # two years and 50,000 km better: 2 * 5 % and 5 * 3 % in log price
+        self.assertAlmostEqual(6000 * 2.71828 ** -0.25, self.value(a, newer)["value"], delta=20)
+
+    def test_only_comparable_cars_count(self):
+        a = car_ad(1, 5000, 2010, 150000)
+        bad = [dict(year=2005), dict(km=240000), dict(kw=150), dict(fuel="Diesel"), dict(doors="5"), dict(model="A4"),
+               dict(pickerl="-1"), dict(title="Audi A5 Motorschaden"), dict(title="Audi A5 EXPORT")]
+        for b in bad:
+            ads = [car_ad(i, 6000, **dict(dict(year=2010, km=150000 + i), **b)) for i in range(2, 7)]
+            self.assertIsNone(self.value(a, ads), b)
+
+    def test_too_few_cars_give_no_value(self):
+        a = car_ad(1, 5000, 2010, 150000)
+        self.assertIsNone(self.value(a, [car_ad(2, 6000, 2010, 150000 + 1), car_ad(3, 6000, 2010, 150000 + 2)]))
+        # the same car in a second ad is no comparable car
+        self.assertIsNone(self.value(a, [car_ad(i, 5000 + i, 2010, 150000) for i in range(2, 7)]))
+        self.assertIsNone(self.value(car_ad(1, 5000, 2010, 150000, model="Sonstige"), [
+            car_ad(i, 6000, 2010, 150000 + i, model="Sonstige") for i in range(2, 7)]))
+
+    def test_similar_engine_is_a_fallback_with_lower_confidence(self):
+        a = car_ad(1, 5000, 2010, 150000)
+        est = self.value(a, [car_ad(i, 6000, 2010, 150000 + i, kw=130) for i in range(2, 20)])
+        self.assertEqual(("similar engine", "medium"), (est["level"], est["conf"]))
+        est = self.value(a, [car_ad(i, 6000, 2010, 150000 + i) for i in range(2, 20)])
+        self.assertEqual(("same engine", "high"), (est["level"], est["conf"]))
+
+    def test_scattered_prices_are_low_confidence(self):
+        a = car_ad(1, 5000, 2010, 150000)
+        est = self.value(a, [car_ad(i, 3500 + 500 * i, 2010, 150000 + i) for i in range(2, 20)])
+        self.assertEqual("low", est["conf"])
+
+    def test_slopes_are_measured_and_never_absurd(self):
+        import math
+        ads = [car_ad(100 * y + k, round(8000 * math.exp(0.08 * (y - 2008) - 0.04 * k)), y, 100000 + 10000 * k, model=m)
+               for m in ("A5", "A4") for y in range(2006, 2011) for k in range(12)]
+        year, km = wh.cars.slopes(ads)[(2006, 2011)]
+        self.assertAlmostEqual(0.08, year, places=2)
+        self.assertAlmostEqual(-0.04, km, places=2)
+        up = [dict(a, price=a["price"] * math.exp(0.08 * a["car"]["km"] / 1e4)) for a in ads]
+        self.assertEqual(0, wh.cars.slopes(up)[(2006, 2011)][1])
+        self.assertEqual(wh.cars.SLOPE, wh.cars.slopes([])[(2006, 2011)])
+
+    def test_warnings_cost_rank(self):
+        today = wh.date(2026, 12, 1)
+        est = dict(value=6000, conf="high")
+        clean = wh.cars.rate(dict(car_ad(1, 5000, 2010, 150000)), est, today)
+        k = dict(car_ad(2, 5000, 2010, 150000))
+        k["car"] = wh.cars.merge(k["car"], "Audi", "Hatte einen Unfall. Zahnriemen fällig. Pickerl bis 01/2027")
+        worse = wh.cars.rate(k, est, today)
+        self.assertGreater(clean["score"], worse["score"])
+        self.assertEqual([clean, worse], sorted([worse, clean], key=wh.cars.rank))
+        self.assertEqual(3, len(worse["warn"]))
+
+
+class CarsCommandTests(TmpDbCase):
+    """`wh cars` end to end on made-up pages."""
+
+    def setUp(self):
+        super().setUp()
+        opened = wh.db
+
+        def tracked():
+            c = opened()
+            self.addCleanup(c.close)
+            return c
+        p = mock.patch.object(wh, "db", tracked)
+        p.start()
+        self.addCleanup(p.stop)
+        self.urls = []
+        self.pool = [car_summary(i, 2000 + 50 * i, 2010, 100000 + 500 * i) for i in range(100, 112)]
+        self.pages = {}
+
+    def fetch(self, url, binary=False):
+        self.urls.append(url)
+        i = re.search(r"adId=(\d+)", url)
+        if i:
+            return url, self.pages.get(int(i.group(1)), "")
+        q = dict(wh.urllib.parse.parse_qsl(wh.urllib.parse.urlsplit(url).query))
+        self.assertEqual("20", q["MOTOR_CONDITION"])
+        return url, search_page(len(self.pool), self.pool)
+
+    def run_cars(self, *argv, router=None):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(wh, "fetch", self.fetch), mock.patch.object(sys, "argv", ["wh", "cars", *argv]), \
+                mock.patch.object(wh, "ask_router", router or mock.Mock(side_effect=AssertionError("no routing asked for"))), \
+                mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            wh.main()
+        return out.getvalue(), err.getvalue()
+
+    def cheap(self, i, price, page=None, **kw):
+        self.pool.append(car_summary(i, price, 2010, 150000 + i, **kw))
+        self.pages[i] = car_page(i, price, 2010, 150000 + i, **(page or {}))
+
+    def test_ranks_by_discount_and_leaves_out_what_the_ad_page_rules_out(self):
+        self.cheap(1, 5000)
+        self.cheap(2, 4500, page=dict(descr="Leider Motorschaden"))
+        self.cheap(3, 6000, page=dict(descr="unfallfrei, Serviceheft"))
+        self.cheap(4, 5500, pickerl="-1")
+        self.cheap(5, 5600, title="Audi A5 EXPORT")
+        self.cheap(6, 5700, page=dict(status="sold"))
+        d = json.loads(self.run_cars("--type", "coupe", "--max", "6500", "--json")[0])
+        self.assertEqual([1, 3], [r["id"] for r in d["cars"]])
+        self.assertEqual({"no Pickerl": 1, "damaged, for parts or export": 2, "sold or offline": 1}, d["hidden"])
+        best = d["cars"][0]
+        self.assertAlmostEqual(7300, best["value"], delta=250)
+        self.assertEqual("high", best["conf"])
+        self.assertEqual(6, best["car"]["month"])
+        self.assertNotIn(2, [x["id"] for r in d["cars"] for x in r["comps"]])   # a wreck is no comparable car
+
+    def test_text_output_and_filters(self):
+        self.cheap(1, 5000)
+        self.cheap(2, 5200, kw=170)
+        out, _ = self.run_cars("--type", "coupe", "--max", "6500", "--ps-max", "200")
+        self.assertIn("€5000", out)
+        self.assertIn("06/2010", out)
+        self.assertNotIn("€5200", out)
+        self.assertIn("CAR_TYPE=9", self.urls[0])
+        self.assertIn("PRICE_TO=16250", self.urls[0])              # comparable cars may cost more than the limit
+
+    def test_cars_stay_out_of_the_ads_table(self):
+        self.cheap(1, 5000)
+        self.run_cars("--type", "coupe", "--max", "6500")
+        self.assertEqual(0, wh.db().execute("select count(*) from ads").fetchone()[0])
+
+    def test_drive_time_limit_asks_once_and_sends_only_places(self):
+        c = wh.db()
+        wh.store(c, [dict(id=9000 + i, title="x", price=1, published="", postcode=p, coords=xy) for i, (p, xy) in enumerate(
+            [("1010", "48.21,16.37"), ("6020", "47.26,11.39"), ("2500", "48.0,16.23"), ("2500", "91.0,16.23")])], wh.now())
+        c.commit()
+        self.cheap(1, 5000, postcode="6020")
+        self.cheap(2, 5100, postcode="2500")
+        self.cheap(3, 5200, postcode="9999")                       # a place wh doesn't know stays in, marked "?"
+        asked = []
+
+        def router(origin, dests):
+            asked.append((origin, dests))
+            return [4.8 if lat < 47.5 else 0.5 for lat, _ in dests]
+        args = ("--type", "coupe", "--max", "6500", "--hours", "3")
+        d = json.loads(self.run_cars(*args, "--json", router=router)[0])
+        self.assertEqual([2, 3], sorted(r["id"] for r in d["cars"]))
+        self.assertEqual(1, d["hidden"]["too far"])
+        self.assertEqual([((48.21, 16.37), [(48.0, 16.23), (47.26, 11.39)])], asked)
+        self.assertIn("0:30 h", self.run_cars(*args, router=router)[0])
+        self.assertEqual(1, len(asked))                            # the second run knows them
+
+    def test_router_down_keeps_the_cars(self):
+        c = wh.db()
+        wh.store(c, [dict(id=9000 + i, title="x", price=1, published="", postcode=p, coords=xy) for i, (p, xy) in enumerate(
+            [("1010", "48.21,16.37"), ("2500", "48.0,16.23")])], wh.now())
+        c.commit()
+        self.cheap(1, 5000, postcode="2500")
+        out, err = self.run_cars("--type", "coupe", "--max", "6500", "--hours", "3", router=mock.Mock(side_effect=OSError("down")))
+        self.assertIn("€5000", out)
+        self.assertIn("no driving times", err)
+
+    def test_one_ad_by_link(self):
+        self.pages[12345678] = car_page(12345678, 5000, 2010, 150000, "Erstbesitz, Klimaanlage funktioniert nicht")
+        out, _ = self.run_cars("https://www.willhaben.at/iad/gebrauchtwagen/d/auto/audi-a5-12345678/")
+        self.assertIn("Market value", out)
+        self.assertIn("owners 1", out)
+        self.assertIn("klimaanlage funktioniert nicht", out)
+        self.assertIn("keyword=Audi+A5", self.urls[1])
+        self.assertIn("CAR_TYPE=9", self.urls[1])
+
+    def test_rare_body_type_is_valued_with_any(self):
+        self.cheap(1, 5000)
+        few = self.pool[-1:] + self.pool[:1]
+        everything = self.pool
+
+        def fetch(url, binary=False):
+            self.pool = few if "CAR_TYPE" in url else everything
+            return CarsCommandTests.fetch(self, url)
+        self.urls = []
+        with mock.patch.object(self, "fetch", fetch):
+            d = json.loads(self.run_cars("--type", "coupe", "--max", "6500", "--json")[0])
+        self.assertEqual(("same engine, any body type", "medium"), (d["cars"][0]["level"], d["cars"][0]["conf"]))
+
+    def test_an_ad_cached_before_cars_were_known_is_read_again(self):
+        c = wh.db()
+        wh.save_detail(c, dict(id=1, status="active", title="Audi A5", price=5000, descr=""), wh.now())
+        c.commit()
+        self.cheap(1, 5000)
+        d = json.loads(self.run_cars("--type", "coupe", "--max", "6500", "--json")[0])
+        self.assertEqual(6, d["cars"][0]["car"]["month"])
+
+    def test_bad_input(self):
+        for argv in (["--type", "ufo"], ["--fuel", "wasser"]):
+            with self.assertRaises(SystemExit):
+                self.run_cars(*argv)
+        for argv in ([], ["audi", "12345678"]):
+            with self.assertRaises((SystemExit, wh.WhError)):
+                self.run_cars(*argv)
+
+    def test_wh_ad_shows_car_facts_only_for_cars(self):
+        with mock.patch.object(wh, "fetch", lambda u, binary=False: (u, car_page(5, 5000, 2010, 150000, "Erstbesitz"))):
+            d = wh.read_detail(5, {})
+        self.assertIn("Car: Audi A5; first registered 06/2010; 150,000 km; 110 kW (150 PS)", wh.fmt_details(d))
+        with mock.patch.object(wh, "fetch", lambda u, binary=False: (u, make_detail_html(6, "RAM 16 GB", 30))):
+            d = wh.read_detail(6, {})
+        self.assertNotIn("car", d)
+        self.assertNotIn("Car:", wh.fmt_details(d))
+
+
 class AdviseRulesTest(unittest.TestCase):
     def test_advise_sends_the_pricing_rules(self):
         """advise asked for "Pricing advice for my ads", the skill says "for the user's ads": the rules never got sent."""

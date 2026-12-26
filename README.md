@@ -22,6 +22,9 @@ wh value dell u2723qe                   # a bare model gets its kind from the ad
 wh crawl --list                         # the categories behind the market values, and when they were last read
 wh watch add gpu --kind gpu --below 0.35   # a saved find; `wh watch run --json` reports new deals once (for a timer)
 
+wh cars --type coupe --max 7000 --ps-max 199 --hours 3   # used cars, ranked against cars of the same engine, age and km
+wh cars <link> <link>                   # one table of what decides a car, its value and the cars behind it
+
 wh offer <link>                         # a haggling plan in round prices: first offer, counter steps, last offer, odds
 wh offer <link> --offered 80 --counter 110   # after the seller answered: the next step and its reply draft
 wh offer --backtest tv speakers         # what happened to ads between two full crawls: gone, early, cut
@@ -61,6 +64,15 @@ willhaben's terms don't allow automated access, so this could get your account l
 - Ads without a clear key (no model, size or capacity in the text) get no value instead of a wrong one. Accessories and parts in the categories (controllers, cases, TV power boards …) are recognised and left out.
 - **Watches** (`~/.config/wh/watches.toml`, edited with `wh watch add/rm`): `wh watch run` reports matching ads that are new or cheaper since the watch's last run and at least `below` (default 25 %) under value, each once. The ads of a category's first full crawl are the starting stock, not news. `--json` is made for a timer or an agent. `--budget SECONDS` stops starting new watches after that long (least recently run first; the JSON lists the `skipped` ones), so a timer with a hard time limit still gets partial results. Watch runs are CPU-bound on a big database (100k+ ads): the market index is built once per kind and run. `wh crawl --new --budget SECONDS` likewise starts no further page after that long and keeps what it read.
 - Asking prices aren't selling prices, and the value is only as good as the key: check the comparables (`wh value <ad link>` lists them).
+
+## Used cars (wh cars)
+
+- The value comes from cars of the same make, model, fuel, body type and power, within 4 years and 80,000 km. Their asking prices are moved to the car's year and mileage with the price drop measured in the same search, then a weighted median. Fewer than 3 such cars: no value, and the ad is listed on its own instead of being dropped.
+- Checked on 2026-12-26 by valuing about 4,300 real ads from the others: half of them were within 10 % of their value for common cars from 2013 on, and within 16 % for coupés and cabrios of any age. Cheap old cars are harder: for coupés and cabrios asking 1,500 to 7,000 euros half were off by more than 24 % and a quarter by more than 47 %. Cheap ads also look about 15 % below value simply because they were picked for being cheap, so compare a gap with the "middle car" line under the table.
+- Cars without a Pickerl, damaged ones and export sales are left out and counted (`--all` keeps them). The table also shows first registration, km, PS, Pickerl, owners, private or dealer, engine tax per year, and quotes what the ad says about defects, accidents, rust, belt or chain. Service book and accident-free are the seller's words.
+- `--hours` asks the public OSRM server for driving times. It gets only the rough middle of each postcode area, taken from ads in the local database, and `--from` (default 1010); times are stored, so a place is asked once. They're without traffic.
+- Car ads aren't stored in the `ads` table, so the other market values and the crawl don't see them.
+- willhaben is the only source. AutoScout24.at was looked at and left out: its terms (§ 8.2, read on 2026-12-26) allow searching only through the forms on the site and forbid automated queries by script, § 8.3 forbids building a database from it, and its robots.txt closes the search results.
 
 ## Price room (wh offer)
 
@@ -119,6 +131,7 @@ If willhaben pushes back (HTTP 403/429/503 or a Cloudflare challenge page), ever
 - `account.py`: the logged-in part (`login`, `chats`, `chat`, `send`, `myads`, `edit`): cookie import from browsers, willhaben's web API and chat WebSocket.
 - `tui.py`: `wh tui`, the full-screen view of chats and own ads (curses).
 - `market.py`: the kinds of items (categories, spec extractors, keys) and the market value maths, pure Python without network or database.
+- `cars.py`: used cars: the facts from an ad's fields and text, market value, ranking, engine tax, pure Python without network or database.
 - `profiles.py`: per-category knowledge that turns ads into comparable specs and filters junk: the built-in profiles (`laptop`, `pc`, `server`, `hue`) and the template engine. A buy note picks one with `wh-profile: laptop`.
 - `templates/example.toml`: a sample template. Your own live in `~/.config/wh/templates/` (see [Templates](#templates)).
 - `skill/willhaben/`: the Claude skill. `SKILL.md` (commands + ground rules) plus `buying.md`, `selling.md` and `data.md`, read when needed.

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """wh: willhaben.at from the terminal. Fast public data with a local cache; Claude does the judging.
 
-Data commands (no AI):  search, facets, ad, history, photos, status, sweep, find, value, offer, crawl, watch,
-                        profiles, doctor
+Data commands (no AI):  search, facets, ad, history, photos, status, sweep, find, value, cars, offer, crawl,
+                        watch, profiles, doctor
 AI commands:            deal, advise, hunt   (gather the data, then ask `claude -p` with the willhaben skill's rules;
                                               --no-ai prints the gathered data instead, for use inside a Claude session)
 
@@ -54,6 +54,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import profiles  # noqa: E402
 import market  # noqa: E402
 import offer  # noqa: E402
+import cars  # noqa: E402
 import account  # noqa: E402
 
 BASE = "https://www.willhaben.at"
@@ -408,6 +409,7 @@ create table if not exists products (id integer primary key, sig text, data text
 create table if not exists alerts (watch text, id integer, price real, at text, primary key (watch, id));
 create table if not exists watch_runs (watch text primary key, at text);
 create table if not exists specs (id integer, kind text, sig text, data text, primary key (id, kind));
+create table if not exists drives (origin text, postcode text, hours real, primary key (origin, postcode));
 """
 # Columns added after the first release: a database from an older wh gets them on open (ALTER TABLE, no data lost).
 # tattrs: willhaben's filter values of the ad ("[21;23, 2535;2537]": condition, handover, size bucket, brand …),
@@ -476,8 +478,9 @@ def store(c, ads, t):
             c.execute("insert into prices values (?,?,?)", (a["id"], a["price"], t))
 
 
-def read_page(url):
-    """One search page as (rows_found, ad summaries), or None when the page has no search result."""
+def read_page(url, row=summary):
+    """One search page as (rows_found, ad summaries), or None when the page has no search result. `row` turns one entry
+    into a summary."""
     _, h = fetch(url)
     sr = page_props(h).get("searchResult")
     if not sr:
@@ -485,7 +488,7 @@ def read_page(url):
     ads, bad = [], 0
     for a in (sr.get("advertSummaryList") or {}).get("advertSummary") or []:
         try:
-            ads.append(summary(a))
+            ads.append(row(a))
         except (KeyError, TypeError, ValueError, AttributeError):   # one odd entry (sponsored row, new ad type) is skipped
             bad += 1
     if bad:
@@ -580,6 +583,9 @@ def read_detail(i, prev):
                  ends=day(ad.get("endDate")), info=info, descr=clean(g("DESCRIPTION")),
                  images=[u for u in (x.get("referenceImageUrl") or x.get("mainImageUrl") for x in imgs) if u],
                  url=final if "/d/" in final else "%s/iad/object?adId=%d" % (BASE, i))
+        car = cars.car({k: v[0] for k, v in at.items() if v})
+        if car:                                                # only car ads get the key
+            d["car"] = car
     return d
 
 
@@ -886,6 +892,8 @@ def fmt_details(d, c=None):
     hist = price_history(c, d["id"]) if c else []
     if len(hist) > 1:
         lines.append("Prices seen by wh: " + ", ".join("%s %s" % (t, euro(p)) for t, _, p in hist))
+    if d.get("car"):
+        lines.append("Car: " + car_line(car_of(d)))
     lines += [d["url"], "Attributes: " + ("; ".join(d["info"]) or "none"), "Photos: %d" % len(d["images"]),
               "Description:", d["descr"] or "(none)"]
     return "\n".join(lines)
@@ -2583,6 +2591,429 @@ def pushback_note(t):
     return "; willhaben pushed back after %.0f s, the rest ran at one request per %.1f s" % (max(_slow_at[0] - t, 0), DELAY)
 
 
+# ---- used cars -------------------------------------------------------------------------------------------------
+
+CARS = BASE + "/iad/gebrauchtwagen/auto/gebrauchtwagenboerse"
+POOL_PRICE = 2.5                                           # comparable cars may cost this much more than --max
+ROUTER = "https://router.project-osrm.org/table/v1/driving/"
+
+
+def car_of(d):
+    """The car of a full ad with what its text says, worked out on every use so a better parser reaches cached ads."""
+    return cars.merge(d["car"], d["title"], d["descr"]) if d.get("car") else None
+
+
+def car_choice(known):
+    """argparse type: 'coupe,cabrio' → ['coupe', 'cabrio'], each one of `known`."""
+    def parse(s):
+        out = [x for x in re.split(r"[,\s]+", s.lower().replace("é", "e")) if x]
+        bad = [x for x in out if x not in known]
+        if bad or not out:
+            raise argparse.ArgumentTypeError("%s: choose from %s" % (", ".join(bad) or "nothing given", ", ".join(known)))
+        return out
+    return parse
+
+
+def car_row(a):
+    at = {k: v[0] for k, v in attrs(a).items() if v}
+    row = summary(a)
+    row.update(car=cars.car(at), junk=cars.junk(row["title"]), abroad=at.get("COUNTRY") not in (None, "", "Österreich"))
+    if not row["car"]:
+        raise ValueError("no make")
+    return row
+
+
+def car_url(words=None, **filters):
+    """A used-car search (used cars only: no wrecks, no new ones) with willhaben's own filter names; None = no filter,
+    a list = any of these."""
+    qs = [("MOTOR_CONDITION", "20")] + ([("keyword", words)] if words else [])
+    for k, v in filters.items():
+        qs += [(k, str(x)) for x in (v if isinstance(v, list) else [v]) if x is not None]
+    return CARS + "?" + urllib.parse.urlencode(qs + [("rows", "200")])
+
+
+def car_pool(jobs, pages, partial=False):
+    """The cars of [(url, body type or None), …] as ([ads], complete). They stay out of the `ads` table: wh's kinds and
+    keyword guesses are about things, not cars. partial=True: a sample is enough, don't warn."""
+    first = pmap(lambda j: read_page(j[0] + "&page=1", car_row), jobs)
+    bad = [r for r in first if not isinstance(r, tuple)]
+    if bad:
+        raise bad[0] if isinstance(bad[0], FetchError) else FetchError("willhaben's car search has no result list; did "
+                                                                       "the site change?")
+    more = [(j, p) for j, r in zip(jobs, first) for p in range(2, min(pages, -(-r[0] // 200)) + 1)]
+    rest = pmap(lambda x: read_page("%s&page=%d" % (x[0][0], x[1]), car_row), more)
+    out, complete = {}, all(-(-r[0] // 200) <= pages for r in first)
+    for (_, body), r in list(zip(jobs, first)) + [(j, r) for (j, _), r in zip(more, rest)]:
+        if not isinstance(r, tuple):
+            log("  a page is missing: %s" % (r or "no result list"))
+            complete = False
+            continue
+        for a in r[1]:
+            a["car"]["body"] = body
+            out.setdefault(a["id"], a)
+    log("  %d used cars read%s" % (len(out), "" if complete or partial else ", not all of them (narrow the search or raise --pages)"))
+    return list(out.values()), complete
+
+
+def centroids(c):
+    """{postcode: (lat, lon)}: the middle of the ads wh has seen there."""
+    at = collections.defaultdict(list)
+    for r in c.execute("select postcode, coords from ads where coords is not null and postcode is not null"):
+        m = re.fullmatch(r"\s*(4[5-9]\.\d+)\s*,\s*(9\.\d+|1[0-7]\.\d+)\s*", r["coords"])   # Austria
+        if m and re.fullmatch(r"\d{4}", r["postcode"]):
+            at[r["postcode"]].append((float(m.group(1)), float(m.group(2))))
+    return {p: tuple(round(statistics.median(x), 3) for x in zip(*v)) for p, v in at.items()}
+
+
+def ask_router(origin, dests):
+    """Driving hours from one (lat, lon) to up to 99 others, from the public OSRM server; None where it knows no way.
+    It gets rounded postcode centres and nothing else."""
+    pts = ";".join("%.3f,%.3f" % (lon, lat) for lat, lon in [origin] + dests)
+    req = urllib.request.Request(ROUTER + pts + "?sources=0&annotations=duration", headers={"User-Agent": "wh (used-car search)"})
+    opener = urllib.request.build_opener(NoRedirect, urllib.request.HTTPSHandler(context=https_context()))
+    with opener.open(req, timeout=30) as r:
+        row = json.loads(r.read(MAX_BYTES))["durations"][0][1:]
+    if len(row) != len(dests):
+        raise ValueError("%d answers for %d places" % (len(row), len(dests)))
+    return [x / 3600 if x is not None else None for x in row]
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a):
+        return None
+
+
+def drives(c, origin, codes):
+    """{postcode: hours by car from `origin`} for the postcodes wh knows the place of. Each one is asked for once."""
+    have = {r["postcode"]: r["hours"] for r in c.execute("select postcode, hours from drives where origin=?", (origin,))}
+    todo = sorted(set(codes) - set(have))
+    if todo:
+        at = centroids(c)
+        if origin not in at:
+            raise WhError("don't know where postcode %s is yet: use a bigger place near it, or run `wh crawl` (the places "
+                          "come from the ads in the database)" % origin)
+        todo = [p for p in todo if p in at]
+        for i in range(0, len(todo), 99):
+            if i:
+                time.sleep(1.1)                             # the public server allows one request a second
+            part = todo[i:i + 99]
+            try:
+                hours = ask_router(at[origin], [at[p] for p in part])
+            except (OSError, http.client.HTTPException, ValueError, KeyError, IndexError, TypeError) as e:
+                log("  no driving times for %d places (%s)" % (len(todo) - i, e))
+                break
+            have.update(zip(part, hours))
+            c.executemany("insert or replace into drives values (?,?,?)", [(origin, p, h) for p, h in zip(part, hours)])
+            c.commit()
+    return have
+
+
+def hm(hours):
+    return "?" if hours is None else "%d:%02d h" % divmod(round(hours * 60), 60)
+
+
+def km(n):
+    return "?" if not n else "{:,} km".format(n)
+
+
+def first_reg(k):
+    return "?" if not k.get("year") else ("%02d/%d" % (k["month"], k["year"]) if k.get("month") else str(k["year"]))
+
+
+def pickerl(k):
+    until = k.get("pickerl_until")
+    return "%s/%s" % (until[5:], until[:4]) if until else "yes" if k.get("pickerl") else "no"
+
+
+def car_notes(k):
+    """What the ad says beyond the numbers, good things first."""
+    out = []
+    if k.get("accident") == "free":
+        out.append("says accident-free")
+    if k.get("book"):
+        out.append("service book")
+    if (k.get("belt") or "").endswith("done"):
+        out.append(k["belt"])
+    return out
+
+
+def car_line(k):
+    """The facts that decide a used car, in one line."""
+    spec = k.get("spec") or ""
+    out = [" ".join(x for x in (k["make"], "" if spec.lower().startswith(k["model"].lower()) else k["model"], spec) if x), "first registered " + first_reg(k), km(k.get("km")),
+           "%s kW (%s PS)" % (k.get("kw") or "?", cars.ps(k.get("kw")) or "?"), k.get("fuel") or "?", k.get("gear") or "?",
+           "Pickerl " + pickerl(k), "owners %s" % (k.get("owners") or "?")] + car_notes(k)
+    out += [w for w, _ in cars.warnings(k, date.today()) if "Pickerl" not in w]
+    out += ["says '%s'" % k[x] for x in ("broken", "export") if k.get(x)]
+    if cars.tax(k):
+        out.append("engine tax %s a year" % euro(cars.tax(k)))
+    return "; ".join(out)
+
+
+def car_table(rows, md=False):
+    drive = any("drive" in r for r in rows)
+    head = (["Price", "Value", "vs value", "Conf", "Car", "First reg", "km", "PS", "Pickerl", "Owners", "P/D"]
+            + (["Drive"] if drive else []) + ["Tax/year"] + (["Notes"] if md else []))
+    out = []
+    for r in rows:
+        k, est = r["car"], r["est"] or {}
+        notes = ["reserved"] * bool(r.get("reserved")) + [w for w, _ in r["warn"]] + car_notes(k)
+        if r.get("read") is False:
+            notes.append("ad page not read")
+        out.append(([euro(r["price"]), euro(est.get("value")), pct(r["discount"]), est.get("conf") or "",
+                     "[%s](%s)" % (link_text(r["title"], 60), r["url"]) if md else r["title"], first_reg(k), km(k.get("km")),
+                     str(cars.ps(k.get("kw")) or "?"), pickerl(k), str(k.get("owners") or "?"), "P" if r.get("private") else "D"]
+                    + ([hm(r.get("drive"))] if drive else []) + [euro(cars.tax(k)) if cars.tax(k) else "?"], "; ".join(notes)))
+    if md:
+        return "\n".join(["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
+                         + ["| " + " | ".join(x if i == 4 else mdsafe(cell(x)) for i, x in enumerate(r + [n])) + " |" for r, n in out])
+    widths = [7, 7, 8, 6, 46, 9, 10, 3, 7, 6, 3] + ([6] if drive else []) + [8]
+    fmt = lambda r: "  ".join(cell(x, w).ljust(w) for x, w in zip(r, widths)).rstrip()  # noqa: E731
+    return "\n".join([fmt(head)] + ["%s\n    %s%s" % (fmt(r), x["url"], "\n    " + cell(n) if n else "")
+                                    for (r, n), x in zip(out, rows)])
+
+
+def car_json(r):
+    est = r["est"]
+    return dict({k: r.get(k) for k in ("id", "title", "url", "price", "value", "discount", "score", "loc", "postcode", "state",
+                                       "private", "published", "drive", "read", "reserved")},
+                conf=est and est["conf"], n=est and est["n"], p25=est and est["p25"], p75=est and est["p75"],
+                level=est and est["level"], warnings=[w for w, _ in r["warn"]], tax=cars.tax(r["car"]), car=r["car"],
+                comps=[dict(id=x["id"], title=x["title"], price=x["price"], adjusted=x["adj"], year=x["car"]["year"],
+                            km=x["car"]["km"], kw=x["car"]["kw"], url=x["url"]) for x in (est["comps"][:10] if est else [])])
+
+
+def car_details(c, ids):
+    """details_many() with the car facts, also for an ad cached by a wh that didn't read them yet."""
+    out = details_many(c, ids)
+    old = [i for i, d in out.items() if isinstance(d, dict) and not d.get("car") and d.get("status") != "offline"]
+    out.update(details_many(c, old, refresh=True) if old else {})
+    return out
+
+
+def car_words(k):
+    return "%s %s" % (k["make"], k["model"])
+
+
+class CarValues:
+    """Market values from a pool of cars. A car with too few comparables of its body type (sellers tag the same Astra GTC
+    as coupé or as compact) is valued against its model with any body type, at medium confidence at most."""
+
+    def __init__(self, c, pool):
+        self.c, self.any_pool, self.any, self.any_slope = c, [], {}, {}
+        self.pool, self.slope = pool, cars.slopes(pool)
+        self.learn()
+
+    def learn(self):
+        """Take the cars out of the comparables whose ad page, once read, says they're damaged or for export only (the
+        search result shows just the title)."""
+        for a in self.pool + self.any_pool:
+            row = None if a["junk"] else self.c.execute("select data from details where id=?", (a["id"],)).fetchone()
+            k = car_of(json.loads(row["data"])) if row else None
+            if k and (k["broken"] or k["export"]):
+                a["junk"] = "says '%s'" % (k["broken"] or k["export"])
+        self.idx, self.any = cars.index(self.pool), cars.index(self.any_pool)
+
+    def widen(self, rows, price_to=None, pages=3):
+        """Fetch the models of the rows that have no value yet, whatever their body type."""
+        todo = collections.defaultdict(list)
+        for r in rows:
+            if cars.group(r["car"]) and r["car"].get("body") and not self.value(r):
+                todo[car_words(r["car"])].append(r["car"]["year"])
+        if todo:
+            log("  too few cars of this body type for %s: reading any body type" % (
+                "%d models" % len(todo) if len(todo) > 1 else "the " + next(iter(todo))))
+            self.any_pool, _ = car_pool([(car_url(w, PRICE_TO=price_to, YEAR_MODEL_FROM=min(y) - cars.YEARS,
+                                         YEAR_MODEL_TO=max(y) + cars.YEARS), None) for w, y in todo.items()], pages, partial=True)
+            self.any_slope = cars.slopes(self.any_pool)
+            self.learn()
+
+    def value(self, r):
+        est = cars.value(r, self.idx, self.slope)
+        if not est and self.any:
+            est = cars.value(dict(r, car=dict(r["car"], body=None)), self.any, self.any_slope)
+            if est:
+                est.update(level=est["level"] + ", any body type", conf="medium" if est["conf"] == "high" else est["conf"])
+        return est
+
+    def rate(self, r):
+        return cars.rate(r, self.value(r), date.today())
+
+
+def read_cars(c, rows, values, a, hidden):
+    """Read these ads in full and rate them again with what the page says. Drops (and counts in `hidden`) the ones that
+    turn out sold, damaged or for export."""
+    got, keep = car_details(c, [r["id"] for r in rows]), []
+    for r in rows:
+        d = got[r["id"]]
+        r["read"] = isinstance(d, dict)
+        if r["read"]:
+            if d["status"] in CLOSED:
+                hidden["sold or offline"].append(r)
+                continue
+            if d.get("car"):
+                r["car"] = dict(car_of(d), body=r["car"]["body"])
+            r["reserved"] = d["status"] == "reserved" or "(reserviert)" in d["title"].lower()
+            r.update(price=d.get("price") or r["price"], seller_name=d.get("seller"))
+            why = next((k for k in ("broken", "export") if r["car"].get(k)), None)
+            if not a.all:
+                if why:
+                    hidden["damaged, for parts or export"].append(dict(r, why=r["car"][why]))
+                    continue
+                if not r["car"]["pickerl"]:
+                    hidden["no Pickerl"].append(r)
+                    continue
+                if (a.max is not None and r["price"] > a.max) or (a.min is not None and r["price"] < a.min):
+                    hidden["price changed"].append(r)
+                    continue
+            elif why:
+                r["car"]["accident"] = r["car"][why]
+        keep.append(values.rate(r))
+    return sorted(keep, key=cars.rank)
+
+
+def car_hits(ads, a, hidden):
+    """The ads that pass the filters; what a buyer would want to know was left out is counted in `hidden`."""
+    out, seen = [], set()
+    for r in ads:
+        k, p = r["car"], r["price"]
+        hp = cars.ps(k["kw"])
+        if (p is None or (a.min is not None and p < a.min) or (a.max is not None and p > a.max)
+                or (a.private and not r["private"])
+                or (a.year_from and (k["year"] or 0) < a.year_from) or (a.year_to and (k["year"] or 9999) > a.year_to)
+                or (a.km_max and (k["km"] or 0) > a.km_max)
+                or (a.ps_min and hp and hp < a.ps_min) or (a.ps_max and hp and hp > a.ps_max)):
+            continue
+        if not a.all and r["junk"]:
+            hidden["damaged, for parts or export"].append(dict(r, why=r["junk"]))
+        elif not a.all and not k["pickerl"]:
+            hidden["no Pickerl"].append(r)
+        else:
+            sig = (k["make"], k["model"], k["kw"], k["year"], k["km"], p) if k["km"] else r["id"]
+            (hidden["listed twice"] if sig in seen else out).append(r)
+            seen.add(sig)
+    return out
+
+
+def cmd_cars(a):
+    c = db()
+    links = [w for w in a.words if re.search(r"willhaben|adId=|^\d{8,}$", w)]
+    if links:
+        if len(links) < len(a.words):
+            raise WhError("give either search words or car ads, not both")
+        return cars_by_link(c, a, [ad_id(w) for w in links])
+    if not (a.words or a.type or a.max):
+        raise WhError("narrow it down: some words (audi a5), --type or --max")
+    wide = lambda x, by: None if x is None else round(x + by)  # noqa: E731
+    jobs = [(car_url(" ".join(a.words) or None, CAR_TYPE=cars.BODIES[b] if b else None,
+                     PRICE_TO=a.max and round(a.max * POOL_PRICE), YEAR_MODEL_FROM=wide(a.year_from, -cars.YEARS),
+                     YEAR_MODEL_TO=wide(a.year_to, cars.YEARS), MILEAGE_TO=wide(a.km_max, cars.KM),
+                     **{"ENGINE/FUEL": [cars.FUELS[x] for x in a.fuel or []],
+                        "TRANSMISSION": [cars.GEARS[x] for x in a.gear or []]}),
+             cars.BODIES[b] if b else None) for b in dict.fromkeys(a.type or [None])]
+    pool, complete = car_pool(jobs, a.pages)
+    values, hidden = CarValues(c, pool), collections.defaultdict(list)
+    rows = car_hits(pool, a, hidden)
+    matching = len(rows)
+    if a.hours is not None:
+        far = drives(c, a.origin, [r["postcode"] for r in rows if not r["abroad"]])
+        near = []
+        for r in rows:
+            r["drive"] = None if r["abroad"] else far.get(r["postcode"])
+            (hidden["too far"] if (r["drive"] or 0) > a.hours or r["abroad"] else near).append(r)
+        rows = near
+    values.widen(rows, a.max and round(a.max * POOL_PRICE))
+    for r in rows:
+        values.rate(r)
+    rows.sort(key=cars.rank)
+    below = [r["discount"] for r in rows if r["est"]]
+    typical = statistics.median(below) if below else None
+    odd = [r for r in rows if r["est"] and r["discount"] >= market.TOO_GOOD]
+    valued = [r for r in rows if r["est"] and r["discount"] < market.TOO_GOOD]
+    unvalued = [r for r in rows if not r["est"]]
+    more = max(a.limit // 2, 5)                            # some of them turn out sold, damaged or worse than they look
+    picks = read_cars(c, valued[:a.limit + more], values, a, hidden)
+    odd = read_cars(c, odd[:a.limit], values, a, hidden)
+    rare = read_cars(c, unvalued[:a.limit], values, a, hidden)
+    # the page can move a car from one list to another (a corrected year or price)
+    values.learn()
+    every = sorted((values.rate(r) for r in picks + odd + rare), key=cars.rank)
+    odd = [r for r in every if r["est"] and r["discount"] >= market.TOO_GOOD]
+    rare = [r for r in every if not r["est"]]
+    picks = [r for r in every if r["est"] and r["discount"] < market.TOO_GOOD][:a.limit]
+    if a.json:
+        print(json.dumps(dict(found=matching, complete=complete, typical_discount=typical and round(typical, 3),
+                              cars=[car_json(r) for r in picks], far_below_value=[car_json(r) for r in odd],
+                              no_value=[car_json(r) for r in rare], no_value_total=len(unvalued),
+                              hidden={k: len(v) for k, v in hidden.items()}), ensure_ascii=False, indent=1))
+        return
+    if not picks and not odd and not rare:
+        print("No car matches.")
+    if picks:
+        print(car_table(picks, a.md))
+    if odd:
+        print("\nFar below value (over %d %%): often damage, a wrong year or km, or a scam. Read the ad first.\n" % round(
+            100 * market.TOO_GOOD))
+        print(car_table(odd, a.md))
+    if rare:
+        print("\nNo market value (fewer than %d comparable cars), cheapest %d of %d:\n" % (cars.MIN_COMPS, len(rare), len(unvalued)))
+        print(car_table(rare, a.md))
+    print()
+    print("%d cars match%s, %d of them with a value. Left out: %s." % (
+        matching, "" if a.hours is None else ", %d within %s of %s" % (len(rows), hm(a.hours), a.origin), len(below),
+        ", ".join("%d %s" % (len(v), k) for k, v in hidden.items()) or "nothing"))
+    if typical is not None:
+        print("Values come from asking prices of similar cars and are often 10-25 %% off for a single car, for cheap old ones up to 50 %%. The middle car here is "
+              "%s against its value, so only a clearly bigger gap means anything." % pct(typical))
+    for r in hidden["damaged, for parts or export"]:
+        if r.get("read"):
+            log("  left out: %s %s: '%s' %s" % (euro(r["price"]), cell(r["title"], 40), r["why"], r["url"]))
+
+
+def cars_by_link(c, a, ids):
+    """Facts, market value and the comparable cars of single ads."""
+    out = []
+    for i in dict.fromkeys(ids):
+        d = car_details(c, [i])[i]
+        if isinstance(d, FetchError):
+            raise d
+        k = car_of(d)
+        if not k:
+            raise WhError("ad %d is %s" % (i, "offline" if d["status"] == "offline" else "not a car ad"))
+        r = dict(id=i, title=cars.bare_title(d["title"]), url=d["url"], price=d["price"], private=d["private"], loc=d["loc"], car=k, read=True,
+                 junk=None, postcode=(re.match(r"\d{4}\b", d["loc"]) or [None])[0], published=d.get("first_published"))
+        pool = []
+        if cars.group(k):
+            pool, _ = car_pool([(car_url(car_words(k), CAR_TYPE=k["body"],
+                                         YEAR_MODEL_FROM=k["year"] - cars.YEARS, YEAR_MODEL_TO=k["year"] + cars.YEARS), k["body"])], a.pages)
+        values = CarValues(c, pool)
+        values.widen([r], pages=a.pages)
+        est = values.value(r)
+        if r["price"] is None:
+            r.update(est=est, value=est and est["value"], discount=None, score=None, warn=cars.warnings(k, date.today()))
+        else:
+            cars.rate(r, est, date.today())
+        if a.hours is not None and r["postcode"]:
+            r["drive"] = drives(c, a.origin, [r["postcode"]]).get(r["postcode"])
+        out.append(r)
+    if a.json:
+        print(json.dumps([car_json(r) for r in out], ensure_ascii=False, indent=1))
+        return
+    print(car_table(out, a.md))
+    for r in out:
+        est = r["est"]
+        print("\n%s\n  %s" % (cell(r["title"], 90), car_line(r["car"])))
+        if not est:
+            print("  No market value: fewer than %d comparable cars on willhaben." % cars.MIN_COMPS)
+            continue
+        print("  Market value %s (middle half %s–%s, %d cars with the %s, %s confidence). Nearest ones, with their price moved "
+              "to this car's year and km:" % (euro(est["value"]), euro(est["p25"]), euro(est["p75"]), est["n"], est["level"], est["conf"]))
+        for x in est["comps"][:10]:
+            print("  %7s → %7s  %d, %s, %d PS  %s\n             %s" % (
+                euro(x["price"]), euro(x["adj"]), x["car"]["year"], km(x["car"]["km"]), cars.ps(x["car"]["kw"]), cell(x["title"], 50),
+                x["url"]))
+
+
 # ---- watches: saved finds that report new deals once -------------------------------------------------------------
 
 WATCHES = os.path.join(os.path.dirname(CONFIG_PATH), "watches.toml")
@@ -2951,6 +3382,32 @@ def main():
     s.add_argument("ad", help="ad ID or link")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_history)
+
+    s = sub.add_parser("cars", help="used cars: a ranked list of a search, each with its market value from similar cars "
+                                    "and the facts that decide (Pickerl, owners, service book, accident, belt); or "
+                                    "one or more car ads by link")
+    s.add_argument("words", nargs="*", help="make/model words (audi a5), or car ad IDs or links")
+    s.add_argument("--type", type=car_choice(cars.BODIES), help="body types: %s (several: coupe,cabrio)" % ", ".join(cars.BODIES))
+    s.add_argument("--min", type=float)
+    s.add_argument("--max", type=float)
+    s.add_argument("--year-from", type=int)
+    s.add_argument("--year-to", type=int)
+    s.add_argument("--km-max", type=int)
+    s.add_argument("--ps-min", type=int)
+    s.add_argument("--ps-max", type=int)
+    s.add_argument("--fuel", type=car_choice(cars.FUELS), help=", ".join(cars.FUELS))
+    s.add_argument("--gear", type=car_choice(cars.GEARS), help=", ".join(cars.GEARS))
+    s.add_argument("--private", action="store_true", help="private sellers only")
+    s.add_argument("--hours", type=float, metavar="H", help="at most H hours' drive (asks the public OSRM router once "
+                                                            "per postcode)")
+    s.add_argument("--from", dest="origin", default="1010", metavar="POSTCODE", help="where the drive starts (default "
+                                                                                    "1010, Wien)")
+    s.add_argument("--limit", type=int, default=20)
+    s.add_argument("--pages", type=int, default=40, help="pages of 200 ads per body type (default 40)")
+    s.add_argument("--all", action="store_true", help="keep cars without a Pickerl, damaged and export-only ones")
+    s.add_argument("--md", action="store_true", help="Markdown table")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_cars)
 
     s = sub.add_parser("offer", help="how far an ad's price can probably drop (no AI): a haggling plan in round prices "
                                      "(opening offer, counter steps, last offer) with rough odds, a draft message; "
